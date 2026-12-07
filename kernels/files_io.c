@@ -156,6 +156,238 @@ int load_plink_partition_mpi(
     return 0;
 }
 
+int load_plink_partition_mmap_mpi(
+    const char *prefix, const int rank,
+    const int world_size, double *load_time,
+    MKL_INT *out_N, MKL_INT *out_M_local,
+    MKL_INT *out_M_glob, MKL_INT *out_nnz,
+    MKL_INT **out_row_ptr, MKL_INT **out_col_ind,
+    double **out_values, bool print_time
+) {
+    CPUTimer timer;
+    cpu_timer_init(&timer, "Load data time (mmap)", print_time);
+
+    char path_buf[512];
+    MKL_INT N = 0, M_global = 0;
+
+    // --- STEP 1: Parse global N and M on Rank 0 ---
+    if (rank == 0) {
+        snprintf(path_buf, sizeof(path_buf), "%s/data.fam", prefix);
+        N = count_file_lines(path_buf);
+
+        snprintf(path_buf, sizeof(path_buf), "%s/data.bim", prefix);
+        M_global = count_file_lines(path_buf);
+    }
+
+    MPI_Bcast(&N, 1, MPI_MKL_INT, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&M_global, 1, MPI_MKL_INT, 0, MPI_COMM_WORLD);
+
+    if (N <= 0 || M_global <= 0) return -1;
+
+    // --- STEP 2: Compute Column Range per Rank ---
+    MKL_INT base_M = M_global / world_size;
+    MKL_INT rem    = M_global % world_size;
+
+    MKL_INT M_local = base_M + (rank < rem ? 1 : 0);
+    MKL_INT j_start = rank * base_M + (rank < rem ? rank : rem);
+
+    // Handle edge case where world_size > M_global (mmap fails if length == 0)
+    if (M_local == 0) {
+        MKL_INT *row_ptr = (MKL_INT *)calloc((size_t)N + 1, sizeof(MKL_INT));
+        if (!row_ptr) return -4;
+
+        *load_time   = cpu_timer_destroy(&timer);
+        *out_N       = N;
+        *out_M_glob  = M_global;
+        *out_M_local = 0;
+        *out_nnz     = 0;
+        *out_row_ptr = row_ptr;
+        *out_col_ind = NULL;
+        *out_values  = NULL;
+        return 0;
+    }
+
+    size_t bytes_per_snp = ((size_t)N + 3) / 4;
+    off_t  byte_offset   = 3 + (off_t)j_start * (off_t)bytes_per_snp;
+    size_t local_bytes   = (size_t)M_local * bytes_per_snp;
+
+    // --- STEP 3: Open .bed, Validate Header & Size, and Page-Aligned mmap ---
+    snprintf(path_buf, sizeof(path_buf), "%s/data.bed", prefix);
+    int fd = open(path_buf, O_RDONLY);
+    if (fd < 0) return -2;
+
+    unsigned char header[3];
+    if (pread(fd, header, 3, 0) != 3 ||
+        header[0] != 0x6C || header[1] != 0x1B || header[2] != 0x01) {
+        close(fd);
+        return -3;
+    }
+
+    // Verify file bounds before mmap so a truncated .bed cannot trigger SIGBUS
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < byte_offset + (off_t)local_bytes) {
+        close(fd);
+        return -5;
+    }
+
+    // mmap requires offset to be a multiple of the OS page size
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) page_size = 4096;
+
+    off_t  page_mask      = ~(off_t)(page_size - 1);
+    off_t  aligned_offset = byte_offset & page_mask;
+    size_t page_delta     = (size_t)(byte_offset - aligned_offset);
+    size_t map_len        = local_bytes + page_delta;
+
+    void *mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, aligned_offset);
+    close(fd); // File descriptor can be closed immediately after mmap
+    if (mapped == MAP_FAILED) {
+        return -4;
+    }
+
+    // Advise kernel for sequential streaming & aggressive page eviction
+    #ifdef POSIX_MADV_SEQUENTIAL
+        posix_madvise(mapped, map_len, POSIX_MADV_SEQUENTIAL);
+    #endif
+
+    const unsigned char *raw_buf = (const unsigned char *)mapped + page_delta;
+
+    // --- STEP 4: Build Local CSR Matrix Directly from Mapped Pages ---
+    MKL_INT *row_counts = (MKL_INT *)calloc((size_t)N, sizeof(MKL_INT));
+    if (!row_counts) {
+        munmap(mapped, map_len);
+        return -4;
+    }
+
+    const MKL_INT full_bytes = N / 4;
+    const MKL_INT tail_base  = full_bytes * 4;
+    MKL_INT total_nnz = 0;
+
+    // Pass 1: Count non-zeros per sample row (4 samples unpacked per byte)
+    for (MKL_INT j = 0; j < M_local; ++j) {
+        const unsigned char *snp_ptr = raw_buf + (size_t)j * bytes_per_snp;
+
+        for (MKL_INT b = 0; b < full_bytes; ++b) {
+            uint8_t byte = snp_ptr[b];
+            MKL_INT i = b * 4;
+
+            // Bit 1 is set iff genotype is 0b10 (1.0) or 0b11 (2.0)
+            uint8_t c0 = (byte >> 1) & 0x01;
+            uint8_t c1 = (byte >> 3) & 0x01;
+            uint8_t c2 = (byte >> 5) & 0x01;
+            uint8_t c3 = (byte >> 7) & 0x01;
+
+            row_counts[i]     += c0;
+            row_counts[i + 1] += c1;
+            row_counts[i + 2] += c2;
+            row_counts[i + 3] += c3;
+            total_nnz += (c0 + c1 + c2 + c3);
+        }
+
+        if (tail_base < N) {
+            uint8_t last_byte = snp_ptr[full_bytes];
+            for (MKL_INT i = tail_base; i < N; ++i) {
+                uint8_t c = (last_byte >> ((i - tail_base) * 2 + 1)) & 0x01;
+                row_counts[i] += c;
+                total_nnz += c;
+            }
+        }
+    }
+
+    // Allocate output CSR arrays
+    MKL_INT *row_ptr  = (MKL_INT *)malloc(((size_t)N + 1) * sizeof(MKL_INT));
+    MKL_INT *col_ind  = (MKL_INT *)malloc((total_nnz > 0 ? (size_t)total_nnz : 1) * sizeof(MKL_INT));
+    double  *values   = (double *)malloc((total_nnz > 0 ? (size_t)total_nnz : 1) * sizeof(double));
+    MKL_INT *curr_pos = (MKL_INT *)malloc((size_t)N * sizeof(MKL_INT));
+
+    if (!row_ptr || !col_ind || !values || !curr_pos) {
+        free(row_counts);
+        free(row_ptr);
+        free(col_ind);
+        free(values);
+        free(curr_pos);
+        munmap(mapped, map_len);
+        return -4;
+    }
+
+    row_ptr[0] = 0;
+    for (MKL_INT i = 0; i < N; ++i) {
+        row_ptr[i + 1] = row_ptr[i] + row_counts[i];
+        curr_pos[i] = row_ptr[i];
+    }
+    free(row_counts);
+
+    // Reset sequential read-ahead hint for the second pass over the mapped region
+    #ifdef POSIX_MADV_SEQUENTIAL
+        posix_madvise(mapped, map_len, POSIX_MADV_SEQUENTIAL);
+    #endif
+
+    // Pass 2: Populate local column indices [0 .. M_local - 1] and values
+    static const double GENO_LUT[4] = {0.0, 0.0, 1.0, 2.0};
+
+    for (MKL_INT j = 0; j < M_local; ++j) {
+        const unsigned char *snp_ptr = raw_buf + (size_t)j * bytes_per_snp;
+
+        for (MKL_INT b = 0; b < full_bytes; ++b) {
+            uint8_t byte = snp_ptr[b];
+            MKL_INT i = b * 4;
+
+            uint8_t b0 = byte & 0x03;
+            uint8_t b1 = (byte >> 2) & 0x03;
+            uint8_t b2 = (byte >> 4) & 0x03;
+            uint8_t b3 = (byte >> 6) & 0x03;
+
+            if (b0 & 0x02) {
+                MKL_INT idx = curr_pos[i]++;
+                col_ind[idx] = j;
+                values[idx]  = GENO_LUT[b0];
+            }
+            if (b1 & 0x02) {
+                MKL_INT idx = curr_pos[i + 1]++;
+                col_ind[idx] = j;
+                values[idx]  = GENO_LUT[b1];
+            }
+            if (b2 & 0x02) {
+                MKL_INT idx = curr_pos[i + 2]++;
+                col_ind[idx] = j;
+                values[idx]  = GENO_LUT[b2];
+            }
+            if (b3 & 0x02) {
+                MKL_INT idx = curr_pos[i + 3]++;
+                col_ind[idx] = j;
+                values[idx]  = GENO_LUT[b3];
+            }
+        }
+
+        if (tail_base < N) {
+            uint8_t last_byte = snp_ptr[full_bytes];
+            for (MKL_INT i = tail_base; i < N; ++i) {
+                uint8_t bits = (last_byte >> ((i - tail_base) * 2)) & 0x03;
+                if (bits & 0x02) {
+                    MKL_INT idx = curr_pos[i]++;
+                    col_ind[idx] = j;
+                    values[idx]  = GENO_LUT[bits];
+                }
+            }
+        }
+    }
+
+    // Release mapped pages and scratch array
+    munmap(mapped, map_len);
+    free(curr_pos);
+
+    *load_time   = cpu_timer_destroy(&timer);
+    *out_N       = N;
+    *out_M_glob  = M_global;
+    *out_M_local = M_local;
+    *out_nnz     = total_nnz;
+    *out_row_ptr = row_ptr;
+    *out_col_ind = col_ind;
+    *out_values  = values;
+
+    return 0;
+}
+
 int save_dist_mat_bin_mpi(
     const char *file_path, const MKL_INT N,
     const unsigned int seed, const int d,

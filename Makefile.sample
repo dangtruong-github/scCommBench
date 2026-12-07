@@ -40,8 +40,11 @@ else
     MKL_LIBS   := -L$(MKLROOT)/lib/intel64 -lmkl_intel_lp64 -lmkl_gnu_thread -lmkl_core -lgomp -lpthread -lm -ldl
 endif
 
+# Expose POSIX/Linux mmap & madvise macros under strict -std=c11
+POSIX_FLAGS := -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE
+
 # Combine all compiler & linker flags
-CFLAGS += $(MPI_CFLAGS) $(MKL_CFLAGS) -I. -Ikernels
+CFLAGS += $(POSIX_FLAGS) $(MPI_CFLAGS) $(MKL_CFLAGS) -I. -Ikernels
 LDLIBS += $(MPI_LIBS) $(MKL_LIBS) -lm
 
 # -----------------------------------------------------------------------------

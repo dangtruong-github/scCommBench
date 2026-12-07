@@ -71,7 +71,7 @@ int main(int argc, char *argv[]) {
     double load_data_time, block_power_time, knn_time, save_time;
     double total_exec_time;
 
-    int err_data = load_plink_partition_mpi(
+    int err_data = load_plink_partition_mmap_mpi(
         read_prefix, rank, world_size,
         &load_data_time, &N, &M_local,
         &M_global, &nnz, &row_ptr,
@@ -86,7 +86,7 @@ int main(int argc, char *argv[]) {
         N, M_local, M_global, rank,
         world_size, d, n_iter, seed,
         num_K_nbs, row_ptr, col_ind,
-        values, mpi_pipelined_ring, save_path,
+        values, naive_seq_lib_baseline, save_path,
         &block_power_time, &knn_time,
         &save_time
     );
