@@ -79,14 +79,6 @@ static inline void heapify_up(DistPair *heap, MKL_INT idx) {
 
 // Files I/O methods
 
-int load_plink_partition_mpi(
-    const char *prefix, const int rank,
-    const int world_size, double *load_time,
-    MKL_INT *out_N, MKL_INT *out_M_local,
-    MKL_INT *out_M_glob, MKL_INT *out_nnz,
-    MKL_INT **out_row_ptr, MKL_INT **out_col_ind,
-    double **out_values, bool print_time
-);
 int load_plink_partition_mmap_mpi(
     const char *prefix, const int rank,
     const int world_size, double *load_time,

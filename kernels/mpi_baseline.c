@@ -39,38 +39,6 @@ static size_t get_available_ram_bytes(void) {
 }
 
 /**
- * Allocates a large 64-byte aligned buffer, falling back to anonymous mmap
- * if heap allocation fails due to size or fragmentation.
- */
-static double *alloc_large_double_buffer(size_t num_elems, bool *used_mmap) {
-    *used_mmap = false;
-    if (num_elems == 0) return NULL;
-
-    size_t bytes = num_elems * sizeof(double);
-    double *ptr  = (double *)aligned_alloc_64(bytes);
-    if (ptr) return ptr;
-
-    void *mapped = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mapped == MAP_FAILED) return NULL;
-
-#ifdef POSIX_MADV_SEQUENTIAL
-    posix_madvise(mapped, bytes, POSIX_MADV_SEQUENTIAL);
-#endif
-    *used_mmap = true;
-    return (double *)mapped;
-}
-
-static void free_large_double_buffer(double *ptr, size_t num_elems, bool used_mmap) {
-    if (!ptr) return;
-    if (used_mmap) {
-        munmap(ptr, num_elems * sizeof(double));
-    } else {
-        mkl_free(ptr);
-    }
-}
-
-/**
  * Globally orthonormalizes column-partitioned V (M_local x d, Row-Major)
  * across all MPI ranks via distributed Cholesky QR:
  *   G = sum_rank(V_local^T * V_local) = R^T * R,  V_local <- V_local * R^{-1}
@@ -184,10 +152,9 @@ void block_power_iter_mpi(
         );
     }
 
-    // Allocate V (M_local x d) using 64-bit size_t arithmetic + mmap fallback
+    // Allocate V (M_local x d) on 64-byte aligned heap
     const size_t v_elems = (size_t)M_local * (size_t)d;
-    bool v_is_mmap = false;
-    double *V = alloc_large_double_buffer(v_elems, &v_is_mmap);
+    double *V = (double *)aligned_alloc_64(v_elems * sizeof(double));
     double *Vt_R = (double *)aligned_alloc_64((size_t)d * (size_t)d * sizeof(double));
     if (!V || !Vt_R) {
         fprintf(stderr, "[Rank %d] Failed to allocate V (%zu bytes)\n", rank, v_elems * sizeof(double));
@@ -367,7 +334,7 @@ void block_power_iter_mpi(
     }
 #endif
 
-    free_large_double_buffer(V, v_elems, v_is_mmap);
+    mkl_free(V);
     mkl_free(Vt_R);
 }
 
@@ -515,10 +482,13 @@ void mpi_baseline(
 
     printf("Running rank=%d/%d with M_local=%lld/%lld\n", rank, world_size, (long long)M_local, (long long)M_global);
 
-    // Allocate output matrix D_final (N x d) with 64-bit size_t arithmetic
-    const size_t d_final_elems = (size_t)N * (size_t)d;
-    bool d_final_is_mmap = false;
-    double *D_final = alloc_large_double_buffer(d_final_elems, &d_final_is_mmap);
+    // Allocate output matrix D_final (N x d) on 64-byte aligned heap
+    const size_t d_final_bytes = (size_t)N * (size_t)d * sizeof(double);
+    double *D_final = (d_final_bytes > 0) ? (double *)aligned_alloc_64(d_final_bytes) : NULL;
+    if (d_final_bytes > 0 && !D_final) {
+        fprintf(stderr, "[Rank %d] Failed to allocate D_final (%zu bytes)\n", rank, d_final_bytes);
+        MPI_Abort(MPI_COMM_WORLD, -1);
+    }
 
     // 2. Execute Block Power Iteration
     printf("=== Running Block Power Iteration (%d iterations, d=%d) of rank=%d ===\n", n_iter, d, rank);
@@ -554,5 +524,5 @@ void mpi_baseline(
         }
     }
 
-    free_large_double_buffer(D_final, d_final_elems, d_final_is_mmap);
+    mkl_free(D_final);
 }

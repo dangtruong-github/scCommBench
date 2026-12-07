@@ -39,38 +39,6 @@ static size_t get_available_ram_bytes(void) {
 }
 
 /**
- * Allocates a large 64-byte aligned buffer, falling back to anonymous mmap
- * if heap allocation fails due to size or fragmentation.
- */
-static double *alloc_large_double_buffer(size_t num_elems, bool *used_mmap) {
-    *used_mmap = false;
-    if (num_elems == 0) return NULL;
-
-    size_t bytes = num_elems * sizeof(double);
-    double *ptr  = (double *)aligned_alloc_64(bytes);
-    if (ptr) return ptr;
-
-    void *mapped = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mapped == MAP_FAILED) return NULL;
-
-#ifdef POSIX_MADV_SEQUENTIAL
-    posix_madvise(mapped, bytes, POSIX_MADV_SEQUENTIAL);
-#endif
-    *used_mmap = true;
-    return (double *)mapped;
-}
-
-static void free_large_double_buffer(double *ptr, size_t num_elems, bool used_mmap) {
-    if (!ptr) return;
-    if (used_mmap) {
-        munmap(ptr, num_elems * sizeof(double));
-    } else {
-        mkl_free(ptr);
-    }
-}
-
-/**
  * Orthonormalizes V (M x d, Row-Major) in-place via Cholesky QR:
  *   G = V^T * V = R^T * R,  V <- V * R^{-1}
  * Avoids allocating large LAPACK QR workspaces proportional to M.
@@ -165,15 +133,14 @@ void block_power_iter_naive(
         );
     }
 
-    // Allocate V (M x d) using 64-bit size_t arithmetic + anonymous mmap fallback
+    // Allocate V (M x d) on 64-byte aligned heap
     const size_t v_elems = (size_t)M * (size_t)d;
-    bool v_is_mmap = false;
-    double *V = alloc_large_double_buffer(v_elems, &v_is_mmap);
+    double *V = (double *)aligned_alloc_64(v_elems * sizeof(double));
     double *Vt_R = (double *)aligned_alloc_64((size_t)d * (size_t)d * sizeof(double));
     if (!V || !Vt_R) {
         fprintf(stderr, "Failed to allocate V (%zu bytes)\n", v_elems * sizeof(double));
         if (X_handle) mkl_sparse_destroy(X_handle);
-        free_large_double_buffer(V, v_elems, v_is_mmap);
+        mkl_free(V);
         mkl_free(Vt_R);
         exit(1);
     }
@@ -338,7 +305,7 @@ void block_power_iter_naive(
     advise_mmap_range(values + base_idx,  (size_t)total_nnz * sizeof(double),  POSIX_MADV_DONTNEED);
 #endif
 
-    free_large_double_buffer(V, v_elems, v_is_mmap);
+    mkl_free(V);
     mkl_free(Vt_R);
 }
 
@@ -477,9 +444,12 @@ void naive_seq_lib_baseline(
     }
 
     CPUTimer timer;
-    const size_t u_elems = (size_t)N * (size_t)d;
-    bool u_is_mmap = false;
-    double *U = alloc_large_double_buffer(u_elems, &u_is_mmap);
+    const size_t u_bytes = (size_t)N * (size_t)d * sizeof(double);
+    double *U = (u_bytes > 0) ? (double *)aligned_alloc_64(u_bytes) : NULL;
+    if (u_bytes > 0 && !U) {
+        fprintf(stderr, "Failed to allocate U (%zu bytes)\n", u_bytes);
+        exit(1);
+    }
 
     // 1. Execute Block Power Iteration and obtain projected embedding U (N x d)
     cpu_timer_init(&timer, "Block Power Iteration", print_result);
@@ -508,5 +478,5 @@ void naive_seq_lib_baseline(
         }
     }
 
-    free_large_double_buffer(U, u_elems, u_is_mmap);
+    mkl_free(U);
 }
