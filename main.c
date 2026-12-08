@@ -20,6 +20,7 @@ static const ModeEntry MODE_MAP[] = {
     { "split_m",   "split M version",          run_split_m   },
     { "naive_seq", "naive sequential version", run_naive_seq },
     { "split_n",   "split N version",          run_split_n   },
+    { "split_nm",  "split NM 2D grid version", run_split_nm  },
 };
 static const size_t NUM_MODES = sizeof(MODE_MAP) / sizeof(MODE_MAP[0]);
 
