@@ -56,6 +56,7 @@ void block_power_iter_naive(
     const char *log_dir, double *U,
     unsigned int random_state, bool print_time
 ) {
+    (void)print_time;
     if (N <= 0 || d <= 0) return;
 
     const size_t nd_elems = (size_t)N * (size_t)d;
@@ -64,11 +65,15 @@ void block_power_iter_naive(
         return;
     }
 
-    CPUTimer timer;
+    CPUTimer timer, iter_timer;
+    double   dt = 0.0;
+
+    cpu_timer_init(&timer, "Power Init V");
 
     const int64_t base_idx  = (int64_t)row_ptr[0];
     const int64_t total_nnz = (int64_t)row_ptr[N] - base_idx;
     if (total_nnz <= 0) {
+        cpu_timer_destroy(&timer);
         memset(U, 0, nd_elems * sizeof(double));
         return;
     }
@@ -144,12 +149,17 @@ void block_power_iter_naive(
 
     // Initial orthonormalization via Cholesky QR (eliminates M x d LAPACK QR workspace)
     orthonormalize_v(M, d, V, Vt_R);
+
+    dt = cpu_timer_destroy(&timer);
     mem_tracker_log(0, log_dir, "03b_power_init_V");
+    time_tracker_log(0, log_dir, "03b_power_init_V", dt);
 
     // 4. Block Power Iteration Loop
     for (int iter = 0; iter < n_iter; ++iter) {
+        cpu_timer_init(&iter_timer, "Power Iteration");
+
         // Step 1: Forward pass U = X @ V (N x d)
-        cpu_timer_init(&timer, "Step 1: Forward SpMM", print_time);
+        cpu_timer_init(&timer, "Step 1: Forward SpMM");
         if (!out_of_core) {
             mkl_sparse_d_mm(SPARSE_OPERATION_NON_TRANSPOSE, 1.0, X_handle, descr,
                             SPARSE_LAYOUT_ROW_MAJOR, V, d, d, 0.0, U, d);
@@ -195,10 +205,11 @@ void block_power_iter_naive(
 #endif
             }
         }
-        cpu_timer_destroy(&timer);
+        dt = cpu_timer_destroy(&timer);
+        time_tracker_log_iter(0, log_dir, "04a_power_forward_spmm", iter, dt);
 
         // Step 2: Backward pass V = X^T @ U (M x d)
-        cpu_timer_init(&timer, "Step 2: Backward SpMM", print_time);
+        cpu_timer_init(&timer, "Step 2: Backward SpMM");
         if (!out_of_core) {
             mkl_sparse_d_mm(SPARSE_OPERATION_TRANSPOSE, 1.0, X_handle, descr,
                             SPARSE_LAYOUT_ROW_MAJOR, U, d, d, 0.0, V, d);
@@ -245,18 +256,22 @@ void block_power_iter_naive(
 #endif
             }
         }
-        cpu_timer_destroy(&timer);
+        dt = cpu_timer_destroy(&timer);
+        time_tracker_log_iter(0, log_dir, "04c_power_backward_spmm", iter, dt);
 
         // Step 3 & 4: Orthonormalize V in-place via Cholesky QR
-        cpu_timer_init(&timer, "Step 3 & 4: Cholesky QR", print_time);
+        cpu_timer_init(&timer, "Step 3 & 4: Cholesky QR");
         orthonormalize_v(M, d, V, Vt_R);
-        cpu_timer_destroy(&timer);
+        dt = cpu_timer_destroy(&timer);
+        time_tracker_log_iter(0, log_dir, "04e_power_cholesky_qr", iter, dt);
 
+        const double iter_dt = cpu_timer_destroy(&iter_timer);
         mem_tracker_log_iter(0, log_dir, "04_power_iter", iter);
+        time_tracker_log_iter(0, log_dir, "04_power_iter_total", iter, iter_dt);
     }
 
     // 5. Final subspace projection U = X @ V (N x d)
-    cpu_timer_init(&timer, "Step 5: Local Rayleigh-Ritz SpMM", print_time);
+    cpu_timer_init(&timer, "Step 5: Local Rayleigh-Ritz SpMM");
     if (!out_of_core) {
         mkl_sparse_d_mm(SPARSE_OPERATION_NON_TRANSPOSE, 1.0, X_handle, descr,
                         SPARSE_LAYOUT_ROW_MAJOR, V, d, d, 0.0, U, d);
@@ -282,7 +297,8 @@ void block_power_iter_naive(
             mkl_sparse_destroy(tile_X);
         }
     }
-    cpu_timer_destroy(&timer);
+    dt = cpu_timer_destroy(&timer);
+    time_tracker_log(0, log_dir, "04f_power_rayleigh_ritz_spmm", dt);
 
     if (X_handle) {
         mkl_sparse_destroy(X_handle);
@@ -312,6 +328,8 @@ void knn_extract_naive(
     if (N <= 0 || num_K_nbs <= 0) return;
 
     const MKL_INT actual_k = (num_K_nbs < N) ? num_K_nbs : N;
+    CPUTimer timer;
+    double   dt = 0.0;
 
     // Advise sequential write pattern in case K_nbs is file-backed mmap
     if (K_nbs) {
@@ -321,6 +339,7 @@ void knn_extract_naive(
     }
 
     // 1. Check available RAM and compute squared row norms: sq_norms[i] = sum_k (U[i, k]^2)
+    cpu_timer_init(&timer, "kNN Squared Norms");
     const size_t norm_bytes = (size_t)N * sizeof(double);
     const size_t avail_ram  = get_available_ram_bytes();
     if (avail_ram > 0 && norm_bytes > avail_ram) {
@@ -345,8 +364,11 @@ void knn_extract_naive(
         }
         sq_norms[i] = norm_sq;
     }
+    dt = cpu_timer_destroy(&timer);
+    time_tracker_log(0, log_dir, "05a_knn_norms", dt);
 
     // 2. Dynamically bound TILE_SIZE to <= 25% of available RAM (max 256 rows)
+    cpu_timer_init(&timer, "kNN Buffer Alloc");
     const size_t cur_avail_ram = get_available_ram_bytes();
     const size_t budget        = cur_avail_ram / 4;
     const size_t row_bytes     = (size_t)N * sizeof(double);
@@ -369,21 +391,29 @@ void knn_extract_naive(
         mkl_free(sq_norms);
         exit(1);
     }
+    dt = cpu_timer_destroy(&timer);
 
     mem_tracker_log(0, log_dir, "05_knn_buffers_allocated");
+    time_tracker_log(0, log_dir, "05b_knn_buffer_alloc", dt);
+
+    double dgemm_sec        = 0.0;
+    double heap_extract_sec = 0.0;
 
     for (MKL_INT block_start = 0; block_start < N; block_start += TILE_SIZE) {
         MKL_INT B_curr = (TILE_SIZE < N - block_start) ? TILE_SIZE : (N - block_start);
         const double *U_block = U + (size_t)block_start * (size_t)d;
 
         // Compute sub-matrix Gram products G_block (B_curr x N) = U_block * U^T
+        cpu_timer_init(&timer, "kNN dgemm");
         cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
                     B_curr, N, d,
                     1.0, U_block, d,
                     U, d,
                     0.0, Dist_block, N);
+        dgemm_sec += cpu_timer_destroy(&timer);
 
         // 3. Extract Top-K Nearest Neighbors per row using thread-local max-heaps
+        cpu_timer_init(&timer, "kNN Heap Search & Extract");
         #pragma omp parallel
         {
             DistPair *heap = (DistPair *)malloc((size_t)actual_k * sizeof(DistPair));
@@ -448,7 +478,11 @@ void knn_extract_naive(
             );
 #endif
         }
+        heap_extract_sec += cpu_timer_destroy(&timer);
     }
+
+    time_tracker_log(0, log_dir, "05d_knn_dgemm_comp", dgemm_sec);
+    time_tracker_log(0, log_dir, "05e_knn_heap_update_extract", heap_extract_sec);
 
     mem_tracker_log(0, log_dir, "06_knn_before_free");
 
@@ -465,7 +499,10 @@ void calculate_naive_seq(
     double *block_power_time, double *knn_time,
     bool print_result, const unsigned int seed
 ) {
-    CPUTimer timer;
+    CPUTimer timer, stage_timer;
+    double   stage_dt = 0.0;
+
+    cpu_timer_init(&stage_timer, "Alloc U");
     const size_t u_bytes = (N > 0 && d > 0) ? ((size_t)N * (size_t)d * sizeof(double)) : 0;
     if (u_bytes > 0) {
         const size_t avail_ram = get_available_ram_bytes();
@@ -481,21 +518,25 @@ void calculate_naive_seq(
         fprintf(stderr, "Failed to allocate U (%zu bytes)\n", u_bytes);
         exit(1);
     }
+    stage_dt = cpu_timer_destroy(&stage_timer);
 
     mem_tracker_log(0, log_dir, "03a_calc_U_alloc");
+    time_tracker_log(0, log_dir, "03a_calc_U_alloc", stage_dt);
 
     // 1. Execute Block Power Iteration and obtain projected embedding U (N x d)
-    cpu_timer_init(&timer, "Block Power Iteration", print_result);
+    cpu_timer_init(&timer, "Block Power Iteration");
     block_power_iter_naive(
         N, M, d, n_iter, row_ptr, col_ind,
         values, log_dir, U, seed, print_result
     );
     *block_power_time = cpu_timer_destroy(&timer);
+    time_tracker_log(0, log_dir, "04_block_power_total", *block_power_time);
 
     // 2. Compute K-Nearest Neighbors directly from U
-    cpu_timer_init(&timer, "KNN", print_result);
+    cpu_timer_init(&timer, "KNN");
     knn_extract_naive(N, d, num_K_nbs, log_dir, U, K_nb);
     *knn_time = cpu_timer_destroy(&timer);
+    time_tracker_log(0, log_dir, "05_knn_total", *knn_time);
 
     // 3. Print Results Summary
     if (K_nb && N > 0 && num_K_nbs > 0) {
@@ -521,19 +562,27 @@ int load_plink_naive_seq(
     MKL_INT **out_row_ptr, MKL_INT **out_col_ind,
     double **out_values, bool print_time
 ) {
-    CPUTimer timer;
-    cpu_timer_init(&timer, "Load data time (mmap)", print_time);
+    (void)print_time;
+    CPUTimer timer, step_timer;
+    double   step_dt = 0.0;
+    cpu_timer_init(&timer, "Load data time (mmap)");
 
     char path_buf[512];
 
     // --- STEP 1: Parse global N and M ---
+    cpu_timer_init(&step_timer, "Load Meta Dims");
     snprintf(path_buf, sizeof(path_buf), "%s/data.fam", prefix);
     MKL_INT N = count_file_lines(path_buf);
 
     snprintf(path_buf, sizeof(path_buf), "%s/data.bim", prefix);
     MKL_INT M = count_file_lines(path_buf);
+    step_dt = cpu_timer_destroy(&step_timer);
+    time_tracker_log(0, log_dir, "01a_meta_parse_dims", step_dt);
 
-    if (N <= 0 || M <= 0) return -1;
+    if (N <= 0 || M <= 0) {
+        cpu_timer_destroy(&timer);
+        return -1;
+    }
 
     size_t bytes_per_snp = ((size_t)N + 3) / 4;
     size_t total_bytes   = (size_t)M * bytes_per_snp;
@@ -542,12 +591,16 @@ int load_plink_naive_seq(
     // --- STEP 2: Open .bed, Validate Header & Size, and mmap ---
     snprintf(path_buf, sizeof(path_buf), "%s/data.bed", prefix);
     int fd = open(path_buf, O_RDONLY);
-    if (fd < 0) return -2;
+    if (fd < 0) {
+        cpu_timer_destroy(&timer);
+        return -2;
+    }
 
     unsigned char header[3];
     if (pread(fd, header, 3, 0) != 3 ||
         header[0] != 0x6C || header[1] != 0x1B || header[2] != 0x01) {
         close(fd);
+        cpu_timer_destroy(&timer);
         return -3;
     }
 
@@ -555,6 +608,7 @@ int load_plink_naive_seq(
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size < file_req_size) {
         close(fd);
+        cpu_timer_destroy(&timer);
         return -5;
     }
 
@@ -563,6 +617,7 @@ int load_plink_naive_seq(
     void *mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd); // File descriptor can be closed immediately after mmap
     if (mapped == MAP_FAILED) {
+        cpu_timer_destroy(&timer);
         return -4;
     }
 
@@ -573,18 +628,23 @@ int load_plink_naive_seq(
     const unsigned char *raw_buf = (const unsigned char *)mapped + 3;
 
     // --- STEP 3: Build CSR Matrix Directly from Mapped Pages ---
+    cpu_timer_init(&step_timer, "Load Pass 1 NNZ");
     const size_t avail_ram        = get_available_ram_bytes();
     const size_t row_counts_bytes = (size_t)N * sizeof(MKL_INT);
     if (avail_ram > 0 && row_counts_bytes > avail_ram) {
         fprintf(stderr, "row_counts (%zu bytes) exceeds available RAM (%zu bytes)\n",
                 row_counts_bytes, avail_ram);
         munmap(mapped, map_len);
+        cpu_timer_destroy(&step_timer);
+        cpu_timer_destroy(&timer);
         return -4;
     }
 
     MKL_INT *row_counts = (MKL_INT *)calloc((size_t)N, sizeof(MKL_INT));
     if (!row_counts) {
         munmap(mapped, map_len);
+        cpu_timer_destroy(&step_timer);
+        cpu_timer_destroy(&timer);
         return -4;
     }
 
@@ -622,8 +682,11 @@ int load_plink_naive_seq(
             }
         }
     }
+    step_dt = cpu_timer_destroy(&step_timer);
+    time_tracker_log(0, log_dir, "02a_load_plink_pass1_nnz", step_dt);
 
     // Check available RAM before allocating CSR arrays + scratch cursor
+    cpu_timer_init(&step_timer, "Load Pass 2 CSR");
     const size_t nnz_alloc_elems = (total_nnz > 0) ? (size_t)total_nnz : 1;
     const size_t csr_alloc_bytes =
         ((size_t)N + 1) * sizeof(MKL_INT) +
@@ -636,6 +699,8 @@ int load_plink_naive_seq(
                 csr_alloc_bytes, cur_avail_ram);
         free(row_counts);
         munmap(mapped, map_len);
+        cpu_timer_destroy(&step_timer);
+        cpu_timer_destroy(&timer);
         return -4;
     }
 
@@ -652,6 +717,8 @@ int load_plink_naive_seq(
         free(values);
         free(curr_pos);
         munmap(mapped, map_len);
+        cpu_timer_destroy(&step_timer);
+        cpu_timer_destroy(&timer);
         return -4;
     }
 
@@ -715,12 +782,16 @@ int load_plink_naive_seq(
             }
         }
     }
+    step_dt = cpu_timer_destroy(&step_timer);
+    time_tracker_log(0, log_dir, "02b_load_plink_pass2_csr", step_dt);
 
     mem_tracker_log(0, log_dir, "02_load_plink_before_munmap");
     munmap(mapped, map_len);
     free(curr_pos);
 
     *load_time   = cpu_timer_destroy(&timer);
+    time_tracker_log(0, log_dir, "02_load_plink_total", *load_time);
+
     *out_N       = N;
     *out_M       = M;
     *out_nnz     = total_nnz;
@@ -738,15 +809,20 @@ int save_dist_mat_bin_naive_seq(
     const MKL_INT num_K_nbs, const MKL_INT *K_nb,
     double *save_time, bool print_time
 ) {
-    CPUTimer timer;
-    cpu_timer_init(&timer, "Save KNN indices", print_time);
+    (void)print_time;
+    CPUTimer timer, step_timer;
+    double   step_dt = 0.0;
+    cpu_timer_init(&timer, "Save KNN indices");
 
     // Header format: N (int32_t), seed (uint32_t), d (int32_t), n_iter (int32_t), num_K_nbs (int32_t)
     const size_t header_size = 5 * sizeof(int32_t); // 20 bytes
 
+    cpu_timer_init(&step_timer, "Save Header");
     int fd = open(file_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         perror("Failed to create binary output file");
+        cpu_timer_destroy(&step_timer);
+        cpu_timer_destroy(&timer);
         return 1;
     }
 
@@ -768,10 +844,15 @@ int save_dist_mat_bin_naive_seq(
     if (write(fd, header_buf, header_size) != (ssize_t)header_size) {
         perror("Error writing header");
         close(fd);
+        cpu_timer_destroy(&step_timer);
+        cpu_timer_destroy(&timer);
         return 1;
     }
+    step_dt = cpu_timer_destroy(&step_timer);
+    time_tracker_log(0, log_dir, "08a_save_header", step_dt);
 
     // 2. Convert MKL_INT indices to int32_t buffer and write sequentially
+    cpu_timer_init(&step_timer, "Save Convert Write");
     const size_t total_elements = (N > 0 && num_K_nbs > 0) ? ((size_t)N * (size_t)num_K_nbs) : 0;
     if (total_elements > 0) {
         const size_t total_bytes = total_elements * sizeof(int32_t);
@@ -780,6 +861,8 @@ int save_dist_mat_bin_naive_seq(
             fprintf(stderr, "int32_t output buffer (%zu bytes) exceeds available RAM (%zu bytes)\n",
                     total_bytes, avail_ram);
             close(fd);
+            cpu_timer_destroy(&step_timer);
+            cpu_timer_destroy(&timer);
             return 1;
         }
 
@@ -787,6 +870,8 @@ int save_dist_mat_bin_naive_seq(
         if (!K_nb_32) {
             fprintf(stderr, "Failed to allocate int32_t conversion buffer\n");
             close(fd);
+            cpu_timer_destroy(&step_timer);
+            cpu_timer_destroy(&timer);
             return 1;
         }
 
@@ -806,6 +891,8 @@ int save_dist_mat_bin_naive_seq(
                 perror("Error writing payload");
                 free(K_nb_32);
                 close(fd);
+                cpu_timer_destroy(&step_timer);
+                cpu_timer_destroy(&timer);
                 return 1;
             }
             bytes_written += (size_t)ret;
@@ -814,11 +901,14 @@ int save_dist_mat_bin_naive_seq(
         mem_tracker_log(0, log_dir, "08_save_bin_with_int32_buf");
         free(K_nb_32);
     }
+    step_dt = cpu_timer_destroy(&step_timer);
+    time_tracker_log(0, log_dir, "08b_save_convert_write", step_dt);
 
     close(fd);
 
     printf("Successfully saved K-nearest neighbor indices (int32_t) to %s\n", file_path);
     *save_time = cpu_timer_destroy(&timer);
+    time_tracker_log(0, log_dir, "08_save_bin_total", *save_time);
 
     return 0;
 }
@@ -837,7 +927,11 @@ int run_naive_seq(
         exit(1);
     }
 
+    CPUTimer stage_timer;
+    double   stage_dt = 0.0;
+
     mem_tracker_log(rank, log_dir, "01_start");
+    time_tracker_init(rank, log_dir);
 
     MKL_INT  N = 0, M = 0, nnz = 0;
     MKL_INT *row_ptr = NULL;
@@ -857,10 +951,12 @@ int run_naive_seq(
         if (col_ind) free(col_ind);
         if (values)  free(values);
         mem_tracker_finish(rank, log_dir, world_size);
+        time_tracker_finish(rank, log_dir, world_size);
         return err_data;
     }
 
     // Check available RAM and allocate output neighbor index buffer K_nb (N x num_K_nbs)
+    cpu_timer_init(&stage_timer, "Alloc K_nb");
     const size_t k_nb_bytes = (N > 0 && num_K_nbs > 0)
         ? ((size_t)N * (size_t)num_K_nbs * sizeof(MKL_INT))
         : 0;
@@ -872,7 +968,9 @@ int run_naive_seq(
             free(row_ptr);
             free(col_ind);
             free(values);
+            cpu_timer_destroy(&stage_timer);
             mem_tracker_finish(rank, log_dir, world_size);
+            time_tracker_finish(rank, log_dir, world_size);
             exit(1);
         }
     }
@@ -883,11 +981,15 @@ int run_naive_seq(
         free(row_ptr);
         free(col_ind);
         free(values);
+        cpu_timer_destroy(&stage_timer);
         mem_tracker_finish(rank, log_dir, world_size);
+        time_tracker_finish(rank, log_dir, world_size);
         exit(1);
     }
+    stage_dt = cpu_timer_destroy(&stage_timer);
 
     mem_tracker_log(rank, log_dir, "03a_alloc_K_nb");
+    time_tracker_log(rank, log_dir, "03a_alloc_K_nb", stage_dt);
 
     calculate_naive_seq(
         N, M, d, n_iter, num_K_nbs,
@@ -914,5 +1016,6 @@ int run_naive_seq(
     *nnz_out    = nnz;
 
     mem_tracker_finish(rank, log_dir, world_size);
+    time_tracker_finish(rank, log_dir, world_size);
     return save_err;
 }

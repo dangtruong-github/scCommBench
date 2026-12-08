@@ -203,7 +203,10 @@ void block_power_iter_split_nm(
 
     const bool has_tile_data = (N_local > 0 && M_local > 0 && row_ptr != NULL);
 
-    CPUTimer timer;
+    CPUTimer timer, iter_timer;
+    double   dt = 0.0;
+
+    cpu_timer_init(&timer, "Power Init V (2D)");
 
     const int64_t base_idx  = has_tile_data ? (int64_t)row_ptr[0] : 0;
     const int64_t total_nnz = has_tile_data ? ((int64_t)row_ptr[N_local] - base_idx) : 0;
@@ -283,11 +286,16 @@ void block_power_iter_split_nm(
     }
 
     orthonormalize_v_2d(M_local, d, V_local, Vt_R, row_comm);
+
+    dt = cpu_timer_destroy(&timer);
     mem_tracker_log(rank, log_dir, "03b_power_init_V");
+    time_tracker_log(rank, log_dir, "03b_power_init_V", dt);
 
     for (int iter = 0; iter < n_iter; ++iter) {
+        cpu_timer_init(&iter_timer, "2D Power Iteration");
+
         // Step 1a: Local Forward Pass U_partial = X_local @ V_local (N_local x d)
-        cpu_timer_init(&timer, "Step 1a: Local Forward SpMM", print_time);
+        cpu_timer_init(&timer, "Step 1a: Local Forward SpMM");
         if (!has_tile_data) {
             if (N_local > 0 && U_local) {
                 memset(U_local, 0, (size_t)N_local * (size_t)d * sizeof(double));
@@ -339,17 +347,19 @@ void block_power_iter_split_nm(
 #endif
             }
         }
-        cpu_timer_destroy(&timer);
+        dt = cpu_timer_destroy(&timer);
+        time_tracker_log_iter(rank, log_dir, "04a_power_forward_spmm", iter, dt);
 
         // Step 1b: Row AllReduce (sum across P_c column blocks)
-        cpu_timer_init(&timer, "Step 1b: Row AllReduce Forward Pass", print_time);
+        cpu_timer_init(&timer, "Step 1b: Row AllReduce Forward Pass");
         if (N_local > 0) {
             MPI_Allreduce(MPI_IN_PLACE, U_local, (int)(N_local * d), MPI_DOUBLE, MPI_SUM, row_comm);
         }
-        cpu_timer_destroy(&timer);
+        dt = cpu_timer_destroy(&timer);
+        time_tracker_log_iter(rank, log_dir, "04b_power_forward_row_allreduce", iter, dt);
 
         // Step 2a: Local Backward Pass V_partial = X_local^T @ U_local (M_local x d)
-        cpu_timer_init(&timer, "Step 2a: Local Backward SpMM", print_time);
+        cpu_timer_init(&timer, "Step 2a: Local Backward SpMM");
         if (!has_tile_data) {
             if (v_elems > 0 && V_local) {
                 memset(V_local, 0, v_elems * sizeof(double));
@@ -402,25 +412,30 @@ void block_power_iter_split_nm(
 #endif
             }
         }
-        cpu_timer_destroy(&timer);
+        dt = cpu_timer_destroy(&timer);
+        time_tracker_log_iter(rank, log_dir, "04c_power_backward_spmm", iter, dt);
 
         // Step 2b: Column AllReduce (sum across P_r row blocks)
-        cpu_timer_init(&timer, "Step 2b: Col AllReduce Backward Pass", print_time);
+        cpu_timer_init(&timer, "Step 2b: Col AllReduce Backward Pass");
         if (v_elems > 0) {
             MPI_Allreduce(MPI_IN_PLACE, V_local, (int)v_elems, MPI_DOUBLE, MPI_SUM, col_comm);
         }
-        cpu_timer_destroy(&timer);
+        dt = cpu_timer_destroy(&timer);
+        time_tracker_log_iter(rank, log_dir, "04d_power_backward_col_allreduce", iter, dt);
 
         // Step 3: Orthonormalize V_local across row_comm via Distributed Cholesky QR
-        cpu_timer_init(&timer, "Step 3: 2D Cholesky QR", print_time);
+        cpu_timer_init(&timer, "Step 3: 2D Cholesky QR");
         orthonormalize_v_2d(M_local, d, V_local, Vt_R, row_comm);
-        cpu_timer_destroy(&timer);
+        dt = cpu_timer_destroy(&timer);
+        time_tracker_log_iter(rank, log_dir, "04e_power_cholesky_qr", iter, dt);
 
+        const double iter_dt = cpu_timer_destroy(&iter_timer);
         mem_tracker_log_iter(rank, log_dir, "04_power_iter", iter);
+        time_tracker_log_iter(rank, log_dir, "04_power_iter_total", iter, iter_dt);
     }
 
     // Step 4a: Final Rayleigh-Ritz Projection U_partial = X_local @ V_local
-    cpu_timer_init(&timer, "Step 4a: Local Rayleigh-Ritz SpMM", print_time);
+    cpu_timer_init(&timer, "Step 4a: Local Rayleigh-Ritz SpMM");
     if (!has_tile_data) {
         if (N_local > 0 && U_local) {
             memset(U_local, 0, (size_t)N_local * (size_t)d * sizeof(double));
@@ -452,14 +467,16 @@ void block_power_iter_split_nm(
             mkl_sparse_destroy(tile_X);
         }
     }
-    cpu_timer_destroy(&timer);
+    dt = cpu_timer_destroy(&timer);
+    time_tracker_log(rank, log_dir, "04f_power_rayleigh_ritz_spmm", dt);
 
     // Step 4b: Row AllReduce Rayleigh-Ritz Pass
-    cpu_timer_init(&timer, "Step 4b: Row AllReduce Rayleigh-Ritz", print_time);
+    cpu_timer_init(&timer, "Step 4b: Row AllReduce Rayleigh-Ritz");
     if (N_local > 0) {
         MPI_Allreduce(MPI_IN_PLACE, U_local, (int)(N_local * d), MPI_DOUBLE, MPI_SUM, row_comm);
     }
-    cpu_timer_destroy(&timer);
+    dt = cpu_timer_destroy(&timer);
+    time_tracker_log(rank, log_dir, "04g_power_rayleigh_ritz_row_allreduce", dt);
 
     if (X_handle) {
         mkl_sparse_destroy(X_handle);
@@ -503,6 +520,8 @@ void knn_extract_split_nm(
     if (N <= 0 || num_K_nbs <= 0) return;
 
     const MKL_INT actual_k = (num_K_nbs < N) ? num_K_nbs : N;
+    CPUTimer timer;
+    double   dt = 0.0;
 
     if (N_sub > 0 && K_nbs_sub) {
 #ifdef POSIX_MADV_SEQUENTIAL
@@ -511,6 +530,7 @@ void knn_extract_split_nm(
     }
 
     // Check per-rank node RAM budget before allocating norm buffers
+    cpu_timer_init(&timer, "2D kNN Norms & Allgatherv");
     const int    local_ranks      = get_local_node_ranks();
     const size_t avail_ram        = get_available_ram_bytes();
     const size_t per_rank_ram     = avail_ram / (size_t)local_ranks;
@@ -561,8 +581,11 @@ void knn_extract_split_nm(
     if (sq_norms_local) mkl_free(sq_norms_local);
     free(recvcounts);
     free(displs);
+    dt = cpu_timer_destroy(&timer);
+    time_tracker_log(rank, log_dir, "05a_knn_norms_allgatherv", dt);
 
     // 2. Size query-row tile (B_TILE) and source-row tile (SRC_TILE) to per-rank RAM budget
+    cpu_timer_init(&timer, "2D kNN Buffer Alloc");
     const size_t cur_avail_ram   = get_available_ram_bytes();
     const size_t per_rank_budget = (cur_avail_ram / (size_t)local_ranks) / 4; // <= 25% free RAM
 
@@ -612,10 +635,16 @@ void knn_extract_split_nm(
             MPI_Abort(MPI_COMM_WORLD, -1);
         }
     }
+    dt = cpu_timer_destroy(&timer);
 
     mem_tracker_log(rank, log_dir, "05_knn_buffers_allocated");
+    time_tracker_log(rank, log_dir, "05b_knn_buffer_alloc", dt);
 
     const double *U_query_sub = (N_sub > 0) ? (U_local + (size_t)sub_start_off * (size_t)d) : NULL;
+
+    double bcast_sec       = 0.0;
+    double dgemm_sec       = 0.0;
+    double heap_update_sec = 0.0;
 
     // 3. Stream candidate U slices along col_comm (across all P_r row groups)
     for (int src_row = 0; src_row < grid->P_r; ++src_row) {
@@ -630,7 +659,9 @@ void knn_extract_split_nm(
                 ? (U_local + (size_t)c_offset * (size_t)d)
                 : U_recv_buf;
 
+            const double t_bcast0 = MPI_Wtime();
             MPI_Bcast((void *)U_src_ptr, (int)(C_curr * d), MPI_DOUBLE, src_row, grid->col_comm);
+            bcast_sec += (MPI_Wtime() - t_bcast0);
 
             if (N_sub <= 0) continue;
 
@@ -640,6 +671,7 @@ void knn_extract_split_nm(
                     : (N_sub - sub_block_start);
                 const double *U_query_block = U_query_sub + (size_t)sub_block_start * (size_t)d;
 
+                const double t_gemm0 = MPI_Wtime();
                 cblas_dgemm(
                     CblasRowMajor, CblasNoTrans, CblasTrans,
                     B_curr, C_curr, d,
@@ -647,7 +679,9 @@ void knn_extract_split_nm(
                     U_src_ptr, d,
                     0.0, Dist_block, C_curr
                 );
+                dgemm_sec += (MPI_Wtime() - t_gemm0);
 
+                const double t_heap0 = MPI_Wtime();
                 #pragma omp parallel for schedule(dynamic)
                 for (MKL_INT r = 0; r < B_curr; ++r) {
                     const MKL_INT sub_i     = sub_block_start + r;
@@ -678,11 +712,17 @@ void knn_extract_split_nm(
                     }
                     heap_sizes[sub_i] = h_sz;
                 }
+                heap_update_sec += (MPI_Wtime() - t_heap0);
             }
         }
     }
 
+    time_tracker_log(rank, log_dir, "05c_knn_bcast_comm", bcast_sec);
+    time_tracker_log(rank, log_dir, "05d_knn_dgemm_comp", dgemm_sec);
+    time_tracker_log(rank, log_dir, "05e_knn_heap_update", heap_update_sec);
+
     // 4. Extract sorted neighbor indices into K_nbs_sub
+    cpu_timer_init(&timer, "2D kNN Heap Extract");
     if (N_sub > 0 && K_nbs_sub) {
         #pragma omp parallel for schedule(static)
         for (MKL_INT sub_i = 0; sub_i < N_sub; ++sub_i) {
@@ -712,6 +752,8 @@ void knn_extract_split_nm(
         );
 #endif
     }
+    dt = cpu_timer_destroy(&timer);
+    time_tracker_log(rank, log_dir, "05f_knn_heap_extract", dt);
 
     mem_tracker_log(rank, log_dir, "06_knn_before_free");
 
@@ -731,8 +773,9 @@ int load_plink_split_nm(
     MKL_INT **out_row_ptr, MKL_INT **out_col_ind,
     double **out_values, bool print_time
 ) {
-    CPUTimer timer;
-    cpu_timer_init(&timer, "Load data time (mmap split_nm)", print_time);
+    CPUTimer timer, step_timer;
+    double   step_dt = 0.0;
+    cpu_timer_init(&timer, "Load data time (mmap split_nm)");
 
     int rank = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -753,6 +796,8 @@ int load_plink_split_nm(
         if (!row_ptr) return -4;
 
         *load_time   = cpu_timer_destroy(&timer);
+        time_tracker_log(rank, log_dir, "02_load_plink_total", *load_time);
+
         *out_N_start = N_start;
         *out_N_end   = N_end;
         *out_M_local = M_local;
@@ -812,6 +857,7 @@ int load_plink_split_nm(
     const unsigned char *raw_buf = (const unsigned char *)mapped + page_delta;
 
     // --- STEP 3: Build Local (N_local x M_local) CSR Directly from Mapped Tile ---
+    cpu_timer_init(&step_timer, "Load Pass 1 NNZ (2D)");
     const int    local_ranks      = get_local_node_ranks();
     const size_t avail_ram        = get_available_ram_bytes();
     const size_t per_rank_ram     = avail_ram / (size_t)local_ranks;
@@ -866,8 +912,11 @@ int load_plink_split_nm(
             }
         }
     }
+    step_dt = cpu_timer_destroy(&step_timer);
+    time_tracker_log(rank, log_dir, "02a_load_plink_pass1_nnz", step_dt);
 
     // Check per-rank node RAM budget before allocating CSR arrays + scratch cursor
+    cpu_timer_init(&step_timer, "Load Pass 2 CSR (2D)");
     const size_t nnz_alloc_elems = (total_nnz > 0) ? (size_t)total_nnz : 1;
     const size_t csr_alloc_bytes =
         ((size_t)N_local + 1) * sizeof(MKL_INT) +
@@ -955,12 +1004,16 @@ int load_plink_split_nm(
             }
         }
     }
+    step_dt = cpu_timer_destroy(&step_timer);
+    time_tracker_log(rank, log_dir, "02b_load_plink_pass2_csr", step_dt);
 
     mem_tracker_log(rank, log_dir, "02_load_plink_before_munmap");
     munmap(mapped, map_len);
     free(curr_pos);
 
     *load_time   = cpu_timer_destroy(&timer);
+    time_tracker_log(rank, log_dir, "02_load_plink_total", *load_time);
+
     *out_N_start = N_start;
     *out_N_end   = N_end;
     *out_M_local = M_local;
@@ -980,12 +1033,14 @@ int save_dist_mat_bin_split_nm(
     const MKL_INT num_K_nbs, const MKL_INT *K_nb_sub,
     const int rank, double *save_time, bool print_time
 ) {
-    CPUTimer timer;
-    cpu_timer_init(&timer, "Save KNN indices", print_time);
+    CPUTimer timer, step_timer;
+    double   step_dt = 0.0;
+    cpu_timer_init(&timer, "Save KNN indices");
 
     const size_t header_size = 5 * sizeof(int32_t); // 20 bytes
 
     // 1. Rank 0 creates/truncates file and writes 32-bit binary header
+    cpu_timer_init(&step_timer, "Save Header Barrier");
     if (rank == 0) {
         int fd = open(file_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) {
@@ -1016,8 +1071,11 @@ int save_dist_mat_bin_split_nm(
     }
 
     MPI_Barrier(MPI_COMM_WORLD);
+    step_dt = cpu_timer_destroy(&step_timer);
+    time_tracker_log(rank, log_dir, "08a_save_header_barrier", step_dt);
 
     // 2. Each rank writes its disjoint [global_sub_start, global_sub_start + N_sub) slice
+    cpu_timer_init(&step_timer, "Save Convert pwrite");
     const size_t total_elements = (N_sub > 0) ? ((size_t)N_sub * (size_t)num_K_nbs) : 0;
     if (total_elements > 0) {
         const size_t total_bytes  = total_elements * sizeof(int32_t);
@@ -1071,12 +1129,15 @@ int save_dist_mat_bin_split_nm(
         mem_tracker_log(rank, log_dir, "08_save_bin_with_int32_buf");
         free(K_nb_32);
     }
+    step_dt = cpu_timer_destroy(&step_timer);
+    time_tracker_log(rank, log_dir, "08b_save_convert_pwrite", step_dt);
 
     if (rank == 0) {
         printf("Successfully saved distributed K-nearest neighbor indices (int32_t) to %s\n", file_path);
     }
 
     *save_time = cpu_timer_destroy(&timer);
+    time_tracker_log(rank, log_dir, "08_save_bin_total", *save_time);
     return 0;
 }
 
@@ -1089,12 +1150,17 @@ int run_split_nm(
     double *knn_time, double *save_time,
     MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
 ) {
+    CPUTimer timer, stage_timer;
+    double   stage_dt = 0.0;
+
     mem_tracker_log(rank, log_dir, "01_start");
+    time_tracker_init(rank, log_dir);
 
     char path_buf[512];
     MKL_INT N = 0, M_global = 0;
 
     // 1. Parse global dimensions on Rank 0 and build 2D process grid
+    cpu_timer_init(&stage_timer, "Meta Bcast & 2D Grid Init");
     if (rank == 0) {
         snprintf(path_buf, sizeof(path_buf), "%s/data.fam", read_prefix);
         N = count_file_lines(path_buf);
@@ -1107,12 +1173,16 @@ int run_split_nm(
     MPI_Bcast(&M_global, 1, MPI_MKL_INT, 0, MPI_COMM_WORLD);
 
     if (N <= 0 || M_global <= 0) {
+        cpu_timer_destroy(&stage_timer);
         mem_tracker_finish(rank, log_dir, world_size);
+        time_tracker_finish(rank, log_dir, world_size);
         return -1;
     }
 
     Grid2D grid;
     init_2d_grid(rank, world_size, N, M_global, &grid);
+    stage_dt = cpu_timer_destroy(&stage_timer);
+    time_tracker_log(rank, log_dir, "01a_meta_bcast_grid_init", stage_dt);
 
     if (rank == 0) {
         printf("Initialized 2D process grid: %d x %d (P_r=%d, P_c=%d)\n",
@@ -1140,6 +1210,7 @@ int run_split_nm(
         if (values)  free(values);
         free_2d_grid(&grid);
         mem_tracker_finish(rank, log_dir, world_size);
+        time_tracker_finish(rank, log_dir, world_size);
         return err_data;
     }
 
@@ -1150,7 +1221,7 @@ int run_split_nm(
            (long long)N_local, (long long)M_local, (long long)local_nnz);
 
     // 3. Execute 2D Block Power Iteration
-    CPUTimer timer;
+    cpu_timer_init(&stage_timer, "Alloc D_local");
     const size_t d_local_bytes = (N_local > 0) ? ((size_t)N_local * (size_t)d * sizeof(double)) : 0;
     if (d_local_bytes > 0) {
         const int    local_ranks  = get_local_node_ranks();
@@ -1168,10 +1239,12 @@ int run_split_nm(
         fprintf(stderr, "[Rank %d] Failed to allocate D_local (%zu bytes)\n", rank, d_local_bytes);
         MPI_Abort(MPI_COMM_WORLD, -1);
     }
+    stage_dt = cpu_timer_destroy(&stage_timer);
 
     mem_tracker_log(rank, log_dir, "03a_calc_D_local_alloc");
+    time_tracker_log(rank, log_dir, "03a_calc_D_local_alloc", stage_dt);
 
-    cpu_timer_init(&timer, "Block Power Iteration", rank == 0);
+    cpu_timer_init(&timer, "Block Power Iteration");
     block_power_iter_split_nm(
         N_local, M_local, d, n_iter, row_ptr,
         col_ind, values, log_dir, D_local,
@@ -1179,12 +1252,14 @@ int run_split_nm(
         seed, rank == 0
     );
     *block_power_time = cpu_timer_destroy(&timer);
+    time_tracker_log(rank, log_dir, "04_block_power_total", *block_power_time);
 
     if (rank == 0) {
         printf("2D Block Power Iteration completed in: %.4f seconds\n\n", *block_power_time);
     }
 
     // 4. Sub-partition [N_start, N_end) across col_id in [0, P_c) for zero-duplication kNN
+    cpu_timer_init(&stage_timer, "Alloc K_nb_sub");
     MKL_INT sub_start_off = 0, sub_end_off = 0;
     get_contiguous_range(N_local, grid.col_id, grid.P_c, &sub_start_off, &sub_end_off);
     const MKL_INT N_sub      = sub_end_off - sub_start_off;
@@ -1208,15 +1283,18 @@ int run_split_nm(
         fprintf(stderr, "[Rank %d] Failed to allocate K_nb_sub (%zu bytes)\n", rank, k_nb_bytes);
         MPI_Abort(MPI_COMM_WORLD, -1);
     }
+    stage_dt = cpu_timer_destroy(&stage_timer);
 
     mem_tracker_log(rank, log_dir, "04c_alloc_K_nb_sub");
+    time_tracker_log(rank, log_dir, "04c_alloc_K_nb_sub", stage_dt);
 
-    cpu_timer_init(&timer, "KNN", rank == 0);
+    cpu_timer_init(&timer, "KNN");
     knn_extract_split_nm(
         N, N_start, N_end, sub_start_off, sub_end_off,
         d, num_K_nbs, log_dir, D_local, K_nb_sub, &grid
     );
     *knn_time = cpu_timer_destroy(&timer);
+    time_tracker_log(rank, log_dir, "05_knn_total", *knn_time);
 
     mem_tracker_log(rank, log_dir, "07_after_knn_split_nm");
 
@@ -1241,8 +1319,11 @@ int run_split_nm(
         rank, save_time, rank == 0
     );
 
+    cpu_timer_init(&stage_timer, "Global NNZ Allreduce");
     MKL_INT global_nnz = 0;
     MPI_Allreduce(&local_nnz, &global_nnz, 1, MPI_MKL_INT, MPI_SUM, MPI_COMM_WORLD);
+    stage_dt = cpu_timer_destroy(&stage_timer);
+    time_tracker_log(rank, log_dir, "08c_global_nnz_allreduce", stage_dt);
 
     if (D_local)  mkl_free(D_local);
     if (K_nb_sub) mkl_free(K_nb_sub);
@@ -1256,5 +1337,6 @@ int run_split_nm(
     *nnz_out    = global_nnz;
 
     mem_tracker_finish(rank, log_dir, world_size);
+    time_tracker_finish(rank, log_dir, world_size);
     return save_err;
 }

@@ -9,6 +9,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include "kernels.h"
+
 static FILE  *g_mem_log         = NULL;
 static double g_mem_t0          = 0.0;
 static bool   g_mem_started     = false;
@@ -94,7 +96,7 @@ void mem_tracker_log(int rank, const char *folder, const char *stage) {
         }
 
         char filepath[600];
-        snprintf(filepath, sizeof(filepath), "%s/out_%d.log", clean_dir, rank);
+        snprintf(filepath, sizeof(filepath), "%s/mem_%d.csv", clean_dir, rank);
 
         g_mem_log = fopen(filepath, "w");
         if (!g_mem_log) {
@@ -145,4 +147,142 @@ void mem_tracker_finish(int rank, const char *folder, int world_size) {
         printf("Max peak RSS (single rank): %.2f MB\n", max_hwm_kb / 1024.0);
         printf("Total peak RSS (all ranks): %.2f MB\n\n", sum_hwm_kb / 1024.0);
     }
+}
+
+static double g_time_tracker_t0 = 0.0;
+
+void time_tracker_init(int rank, const char *log_dir) {
+    g_time_tracker_t0 = MPI_Wtime();
+    if (!log_dir || log_dir[0] == '\0') return;
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s/time_%d.csv", log_dir, rank);
+    FILE *fp = fopen(path, "w");
+    if (!fp) {
+        fprintf(stderr, "[Rank %d] Warning: could not open %s for timing log\n", rank, path);
+        return;
+    }
+    fprintf(fp, "rank,stage,iter,elapsed_sec,cum_sec\n");
+    fclose(fp);
+}
+
+void time_tracker_log_iter(int rank, const char *log_dir, const char *stage, int iter, double elapsed_sec) {
+    if (!log_dir || log_dir[0] == '\0') return;
+
+    const double cum_sec = MPI_Wtime() - g_time_tracker_t0;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/time_%d.csv", log_dir, rank);
+
+    FILE *fp = fopen(path, "a");
+    if (!fp) return;
+    fprintf(fp, "%d,%s,%d,%.6f,%.6f\n", rank, stage, iter, elapsed_sec, cum_sec);
+    fclose(fp);
+}
+
+void time_tracker_log(int rank, const char *log_dir, const char *stage, double elapsed_sec) {
+    time_tracker_log_iter(rank, log_dir, stage, -1, elapsed_sec);
+}
+
+void time_tracker_finish(int rank, const char *log_dir, int world_size) {
+    const double total_sec = MPI_Wtime() - g_time_tracker_t0;
+    time_tracker_log(rank, log_dir, "09_total_run_split_n", total_sec);
+
+    if (!log_dir || log_dir[0] == '\0') return;
+    MPI_Barrier(MPI_COMM_WORLD);
+
+    if (rank != 0) return;
+
+    // Aggregate per-stage min / mean / max across ranks into time_summary.csv
+    typedef struct {
+        char   stage[128];
+        int    iter;
+        double min_sec;
+        double max_sec;
+        double sum_sec;
+        int    min_rank;
+        int    max_rank;
+        int    count;
+    } StageStat;
+
+    size_t     cap   = 64;
+    size_t     n_st  = 0;
+    StageStat *stats = (StageStat *)calloc(cap, sizeof(StageStat));
+    if (!stats) return;
+
+    char path[512], line[256];
+    for (int r = 0; r < world_size; ++r) {
+        snprintf(path, sizeof(path), "%s/time_%d.csv", log_dir, r);
+        FILE *fp = fopen(path, "r");
+        if (!fp) continue;
+
+        // Skip header
+        if (!fgets(line, sizeof(line), fp)) {
+            fclose(fp);
+            continue;
+        }
+
+        int    row_rank = 0, iter = -1;
+        char   stage[128];
+        double elapsed = 0.0, cum = 0.0;
+
+        while (fgets(line, sizeof(line), fp)) {
+            if (sscanf(line, "%d,%127[^,],%d,%lf,%lf", &row_rank, stage, &iter, &elapsed, &cum) != 5) {
+                continue;
+            }
+
+            size_t idx = n_st;
+            for (size_t i = 0; i < n_st; ++i) {
+                if (stats[i].iter == iter && strcmp(stats[i].stage, stage) == 0) {
+                    idx = i;
+                    break;
+                }
+            }
+
+            if (idx == n_st) {
+                if (n_st == cap) {
+                    cap *= 2;
+                    StageStat *tmp = (StageStat *)realloc(stats, cap * sizeof(StageStat));
+                    if (!tmp) break;
+                    stats = tmp;
+                }
+                snprintf(stats[n_st].stage, sizeof(stats[n_st].stage), "%s", stage);
+                stats[n_st].iter     = iter;
+                stats[n_st].min_sec  = elapsed;
+                stats[n_st].max_sec  = elapsed;
+                stats[n_st].sum_sec  = elapsed;
+                stats[n_st].min_rank = row_rank;
+                stats[n_st].max_rank = row_rank;
+                stats[n_st].count    = 1;
+                n_st++;
+            } else {
+                if (elapsed < stats[idx].min_sec) {
+                    stats[idx].min_sec  = elapsed;
+                    stats[idx].min_rank = row_rank;
+                }
+                if (elapsed > stats[idx].max_sec) {
+                    stats[idx].max_sec  = elapsed;
+                    stats[idx].max_rank = row_rank;
+                }
+                stats[idx].sum_sec += elapsed;
+                stats[idx].count++;
+            }
+        }
+        fclose(fp);
+    }
+
+    snprintf(path, sizeof(path), "%s/time_summary.csv", log_dir);
+    FILE *out = fopen(path, "w");
+    if (out) {
+        fprintf(out, "stage,iter,min_sec,mean_sec,max_sec,min_rank,max_rank\n");
+        for (size_t i = 0; i < n_st; ++i) {
+            double mean = (stats[i].count > 0) ? (stats[i].sum_sec / stats[i].count) : 0.0;
+            fprintf(out, "%s,%d,%.6f,%.6f,%.6f,%d,%d\n",
+                    stats[i].stage, stats[i].iter,
+                    stats[i].min_sec, mean, stats[i].max_sec,
+                    stats[i].min_rank, stats[i].max_rank);
+        }
+        fclose(out);
+    }
+
+    free(stats);
 }

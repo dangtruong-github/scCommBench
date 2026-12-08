@@ -171,3 +171,7 @@ void read_proc_mem_kb(long *rss_kb, long *hwm_kb);
 void mem_tracker_log(int rank, const char *folder, const char *stage);
 void mem_tracker_log_iter(int rank, const char *folder, const char *prefix, int iter);
 void mem_tracker_finish(int rank, const char *folder, int world_size);
+void time_tracker_init(int rank, const char *log_dir);
+void time_tracker_log(int rank, const char *log_dir, const char *stage, double elapsed_sec);
+void time_tracker_log_iter(int rank, const char *log_dir, const char *stage, int iter, double elapsed_sec);
+void time_tracker_finish(int rank, const char *log_dir, int world_size);

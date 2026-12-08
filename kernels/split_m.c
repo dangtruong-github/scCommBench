@@ -39,13 +39,15 @@ int load_plink_split_m(
     MKL_INT **out_col_ind, double **out_values,
     bool print_time
 ) {
-    CPUTimer timer;
-    cpu_timer_init(&timer, "Load data time (mmap)", print_time);
+    CPUTimer timer, step_timer;
+    double   step_dt = 0.0;
+    cpu_timer_init(&timer, "Load data time (mmap)");
 
     char path_buf[512];
     MKL_INT N = 0, M_global = 0;
 
     // --- STEP 1: Parse global N and M on Rank 0 ---
+    cpu_timer_init(&step_timer, "Load Meta Bcast");
     if (rank == 0) {
         snprintf(path_buf, sizeof(path_buf), "%s/data.fam", prefix);
         N = count_file_lines(path_buf);
@@ -56,6 +58,8 @@ int load_plink_split_m(
 
     MPI_Bcast(&N, 1, MPI_MKL_INT, 0, MPI_COMM_WORLD);
     MPI_Bcast(&M_global, 1, MPI_MKL_INT, 0, MPI_COMM_WORLD);
+    step_dt = cpu_timer_destroy(&step_timer);
+    time_tracker_log(rank, log_dir, "02a_load_plink_meta_bcast", step_dt);
 
     if (N <= 0 || M_global <= 0) return -1;
 
@@ -72,6 +76,8 @@ int load_plink_split_m(
         if (!row_ptr) return -4;
 
         *load_time   = cpu_timer_destroy(&timer);
+        time_tracker_log(rank, log_dir, "02_load_plink_total", *load_time);
+
         *out_N       = N;
         *out_M_glob  = M_global;
         *out_M_local = 0;
@@ -128,6 +134,7 @@ int load_plink_split_m(
     const unsigned char *raw_buf = (const unsigned char *)mapped + page_delta;
 
     // --- STEP 4: Build Local CSR Matrix Directly from Mapped Pages ---
+    cpu_timer_init(&step_timer, "Load Pass 1 NNZ");
     const int    local_ranks  = get_local_node_ranks();
     const size_t avail_ram    = get_available_ram_bytes();
     const size_t per_rank_ram = avail_ram / (size_t)local_ranks;
@@ -180,8 +187,11 @@ int load_plink_split_m(
             }
         }
     }
+    step_dt = cpu_timer_destroy(&step_timer);
+    time_tracker_log(rank, log_dir, "02b_load_plink_pass1_nnz", step_dt);
 
     // Check per-rank node RAM budget before allocating CSR arrays + scratch cursor
+    cpu_timer_init(&step_timer, "Load Pass 2 CSR");
     const size_t nnz_alloc_elems = (total_nnz > 0) ? (size_t)total_nnz : 1;
     const size_t csr_alloc_bytes =
         ((size_t)N + 1) * sizeof(MKL_INT) +
@@ -275,6 +285,8 @@ int load_plink_split_m(
             }
         }
     }
+    step_dt = cpu_timer_destroy(&step_timer);
+    time_tracker_log(rank, log_dir, "02c_load_plink_pass2_csr", step_dt);
 
     // Release mapped pages and scratch array
     mem_tracker_log(rank, log_dir, "02_load_plink_before_munmap");
@@ -282,6 +294,8 @@ int load_plink_split_m(
     free(curr_pos);
 
     *load_time   = cpu_timer_destroy(&timer);
+    time_tracker_log(rank, log_dir, "02_load_plink_total", *load_time);
+
     *out_N       = N;
     *out_M_glob  = M_global;
     *out_M_local = M_local;
@@ -302,7 +316,11 @@ int run_split_m(
     double *knn_time, double *save_time,
     MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
 ) {
+    CPUTimer stage_timer;
+    double   stage_dt = 0.0;
+
     mem_tracker_log(rank, log_dir, "01_start");
+    time_tracker_init(rank, log_dir);
 
     MKL_INT  N = 0, M_global = 0, M_local = 0, local_nnz = 0;
     MKL_INT *row_ptr = NULL;
@@ -323,9 +341,11 @@ int run_split_m(
         if (col_ind) free(col_ind);
         if (values)  free(values);
         mem_tracker_finish(rank, log_dir, world_size);
+        time_tracker_finish(rank, log_dir, world_size);
         return err_data;
     }
 
+    cpu_timer_init(&stage_timer, "Alloc K_nb");
     MKL_INT N_start = 0, N_end = 0;
     get_start_end(N, rank, world_size, &N_start, &N_end);
     const MKL_INT N_local    = (N_end > N_start) ? (N_end - N_start) : 0;
@@ -349,17 +369,22 @@ int run_split_m(
         fprintf(stderr, "[Rank %d] Failed to allocate K_nb (%zu bytes)\n", rank, k_nb_bytes);
         MPI_Abort(MPI_COMM_WORLD, -1);
     }
+    stage_dt = cpu_timer_destroy(&stage_timer);
 
     mem_tracker_log(rank, log_dir, "03a_alloc_K_nb");
+    time_tracker_log(rank, log_dir, "03a_alloc_K_nb", stage_dt);
 
+    cpu_timer_init(&stage_timer, "Calculate split_m");
     calculate_split_m(
         N, M_local, M_global, rank, world_size,
         d, n_iter, num_K_nbs, row_ptr, col_ind,
         values, log_dir, K_nb, block_power_time,
         knn_time, rank == 0, seed
     );
+    stage_dt = cpu_timer_destroy(&stage_timer);
 
     mem_tracker_log(rank, log_dir, "07_after_calculate_split_m");
+    time_tracker_log(rank, log_dir, "07_calculate_split_m_total", stage_dt);
 
     int save_err = save_dist_mat_bin_split_m(
         save_path, log_dir, N, seed, d, n_iter,
@@ -367,8 +392,11 @@ int run_split_m(
         save_time, rank == 0
     );
 
+    cpu_timer_init(&stage_timer, "Global NNZ Allreduce");
     MKL_INT global_nnz = 0;
     MPI_Allreduce(&local_nnz, &global_nnz, 1, MPI_MKL_INT, MPI_SUM, MPI_COMM_WORLD);
+    stage_dt = cpu_timer_destroy(&stage_timer);
+    time_tracker_log(rank, log_dir, "08c_global_nnz_allreduce", stage_dt);
 
     // 5. Memory Cleanup
     if (K_nb)    mkl_free(K_nb);
@@ -381,5 +409,6 @@ int run_split_m(
     *nnz_out    = global_nnz;
 
     mem_tracker_finish(rank, log_dir, world_size);
+    time_tracker_finish(rank, log_dir, world_size);
     return save_err;
 }

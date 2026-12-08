@@ -95,27 +95,16 @@ double cpu_timer_get_time(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-void cpu_timer_init(CPUTimer *timer, const char *name, bool print_out) {
+void cpu_timer_init(CPUTimer *timer, const char *name) {
     if (!timer) return;
     
     timer->function_name = name;
-    timer->print_out = print_out;
     timer->start_time = cpu_timer_get_time();
 }
 
 double cpu_timer_destroy(CPUTimer *timer) {
     if (!timer) return 0.0;
-    
-    double elapsed = cpu_timer_get_time() - timer->start_time;
-    
-    if (timer->print_out) {
-        printf("[%s] Elapsed time: %.6f seconds\n", 
-               timer->function_name ? timer->function_name : "Timer", 
-               elapsed);
-        fflush(NULL);
-    }
-    
-    return elapsed;
+    return (double)(cpu_timer_get_time() - timer->start_time);
 }
 
 void get_start_end(MKL_INT N, int rank, int world_size, MKL_INT *N_start, MKL_INT *N_end) {

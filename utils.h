@@ -33,7 +33,7 @@ typedef struct {
 double cpu_timer_get_time(void);
 
 // Replaces constructor
-void cpu_timer_init(CPUTimer *timer, const char *name, bool print_out);
+void cpu_timer_init(CPUTimer *timer, const char *name);
 
 // Replaces destructor (calculates elapsed time and optionally prints)
 double cpu_timer_destroy(CPUTimer *timer);
