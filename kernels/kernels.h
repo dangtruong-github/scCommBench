@@ -20,23 +20,32 @@ typedef struct {
     MKL_INT index;
 } DistPair;
 
-void mpi_baseline(
-    const MKL_INT N, const MKL_INT M_local,
-    const MKL_INT M_global, const int rank,
-    const int world_size, const int d, const int n_iter,
-    const MKL_INT num_K_nbs, const MKL_INT *row_ptr,
-    const MKL_INT *col_ind, const double *values,
-    MKL_INT *K_nb, double *block_power_time, double *knn_time,
-    bool print_result, const unsigned int seed
+int run_naive_seq(
+    const int rank, const int world_size, const int d,
+    const int n_iter, const unsigned int seed,
+    const MKL_INT num_K_nbs, const char *read_prefix,
+    const char *save_path, double *load_data_time,
+    double *block_power_time, double *knn_time,
+    double *save_time, MKL_INT *N_glob_out,
+    MKL_INT *M_glob_out, MKL_INT *nnz_out
 );
-void naive_seq_lib_baseline(
-    const MKL_INT N, const MKL_INT M_local,
-    const MKL_INT M_global, const int rank,
-    const int world_size, const int d, const int n_iter,
-    const MKL_INT num_K_nbs, const MKL_INT *row_ptr,
-    const MKL_INT *col_ind, const double *values,
-    MKL_INT *K_nb, double *block_power_time, double *knn_time,
-    bool print_result, const unsigned int seed
+int run_split_m(
+    const int rank, const int world_size, const int d,
+    const int n_iter, const unsigned int seed,
+    const MKL_INT num_K_nbs, const char *read_prefix,
+    const char *save_path, double *load_data_time,
+    double *block_power_time, double *knn_time,
+    double *save_time, MKL_INT *N_glob_out,
+    MKL_INT *M_glob_out, MKL_INT *nnz_out
+);
+int run_split_n(
+    const int rank, const int world_size, const int d,
+    const int n_iter, const unsigned int seed,
+    const MKL_INT num_K_nbs, const char *read_prefix,
+    const char *save_path, double *load_data_time,
+    double *block_power_time, double *knn_time,
+    double *save_time, MKL_INT *N_glob_out,
+    MKL_INT *M_glob_out, MKL_INT *nnz_out
 );
 
 // Standard binary max-heap sift-down
@@ -77,21 +86,56 @@ static inline void heapify_up(DistPair *heap, MKL_INT idx) {
     }
 }
 
-// Files I/O methods
+// Helper to count lines in a text file (.fam / .bim / .bin)
+static inline MKL_INT count_file_lines(const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return -1;
 
-int load_plink_partition_mmap_mpi(
-    const char *prefix, const int rank,
-    const int world_size, double *load_time,
-    MKL_INT *out_N, MKL_INT *out_M_local,
-    MKL_INT *out_M_glob, MKL_INT *out_nnz,
-    MKL_INT **out_row_ptr, MKL_INT **out_col_ind,
-    double **out_values, bool print_time
-);
-int save_dist_mat_bin_mpi(
-    const char *file_path, const MKL_INT N,
-    const unsigned int seed, const int d,
-    const int n_iter, const MKL_INT num_K_nbs,
-    const MKL_INT *K_nb, const int rank,
-    const int world_size, double *save_time,
-    bool print_time
-);
+    MKL_INT lines = 0;
+    int ch;
+    int last_ch = '\n';
+    
+    while ((ch = fgetc(fp)) != EOF) {
+        if (ch == '\n') {
+            lines++;
+        }
+        last_ch = ch;
+    }
+    
+    // Handle files that don't end with a trailing newline
+    if (last_ch != '\n' && lines >= 0) {
+        lines++;
+    }
+
+    fclose(fp);
+    return lines;
+}
+
+/**
+ * Page-aligns an arbitrary pointer (such as an offset-adjusted mmap slice)
+ * and issues a portable POSIX page-cache hint without mutating memory.
+ */
+static inline void advise_mmap_range(const void *ptr, size_t bytes, int advice) {
+    if (!ptr || bytes == 0) return;
+
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) page_size = 4096;
+
+    uintptr_t addr         = (uintptr_t)ptr;
+    uintptr_t aligned_addr = addr & ~((uintptr_t)page_size - 1);
+    size_t    aligned_len  = bytes + (size_t)(addr - aligned_addr);
+
+    posix_madvise((void *)aligned_addr, aligned_len, advice);
+}
+
+/**
+ * Queries currently available physical RAM on the local CPU node.
+ */
+static inline size_t get_available_ram_bytes(void) {
+    long avail_pages = sysconf(_SC_AVPHYS_PAGES);
+    long page_size   = sysconf(_SC_PAGESIZE);
+    if (avail_pages > 0 && page_size > 0) {
+        return (size_t)avail_pages * (size_t)page_size;
+    }
+    return 4ULL * 1024 * 1024 * 1024; // Conservative 4 GB fallback
+}

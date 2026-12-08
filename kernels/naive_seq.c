@@ -10,35 +10,6 @@
 #include <unistd.h>
 
 /**
- * Page-aligns an arbitrary pointer (such as an offset-adjusted mmap slice)
- * and issues a portable POSIX page-cache hint without mutating memory.
- */
-static void advise_mmap_range(const void *ptr, size_t bytes, int advice) {
-    if (!ptr || bytes == 0) return;
-
-    long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size <= 0) page_size = 4096;
-
-    uintptr_t addr         = (uintptr_t)ptr;
-    uintptr_t aligned_addr = addr & ~((uintptr_t)page_size - 1);
-    size_t    aligned_len  = bytes + (size_t)(addr - aligned_addr);
-
-    posix_madvise((void *)aligned_addr, aligned_len, advice);
-}
-
-/**
- * Queries currently available physical RAM on the local machine.
- */
-static size_t get_available_ram_bytes(void) {
-    long avail_pages = sysconf(_SC_AVPHYS_PAGES);
-    long page_size   = sysconf(_SC_PAGESIZE);
-    if (avail_pages > 0 && page_size > 0) {
-        return (size_t)avail_pages * (size_t)page_size;
-    }
-    return 4ULL * 1024 * 1024 * 1024; // Conservative 4 GB fallback
-}
-
-/**
  * Orthonormalizes V (M x d, Row-Major) in-place via Cholesky QR:
  *   G = V^T * V = R^T * R,  V <- V * R^{-1}
  * Avoids allocating large LAPACK QR workspaces proportional to M.
@@ -427,22 +398,14 @@ void knn_extract_naive(
     mkl_free(sq_norms);
 }
 
-void naive_seq_lib_baseline(
-    const MKL_INT N, const MKL_INT M_local,
-    const MKL_INT M_global, const int rank,
-    const int world_size, const int d, const int n_iter,
+void calculate_naive_seq(
+    const MKL_INT N, const MKL_INT M,
+    const int d, const int n_iter,
     const MKL_INT num_K_nbs, const MKL_INT *row_ptr,
     const MKL_INT *col_ind, const double *values,
     MKL_INT *K_nb, double *block_power_time, double *knn_time,
     bool print_result, const unsigned int seed
 ) {
-    printf("M_global=%lld, rank=%d, world_size=%d\n", (long long)M_global, rank, world_size);
-
-    if (world_size > 1) {
-        printf("This only works for np=1\n");
-        exit(1);
-    }
-
     CPUTimer timer;
     const size_t u_bytes = (size_t)N * (size_t)d * sizeof(double);
     double *U = (u_bytes > 0) ? (double *)aligned_alloc_64(u_bytes) : NULL;
@@ -454,8 +417,8 @@ void naive_seq_lib_baseline(
     // 1. Execute Block Power Iteration and obtain projected embedding U (N x d)
     cpu_timer_init(&timer, "Block Power Iteration", print_result);
     block_power_iter_naive(
-        N, M_local, d, n_iter, row_ptr,
-        col_ind, values, U, seed, print_result
+        N, M, d, n_iter, row_ptr, col_ind,
+        values, U, seed, print_result
     );
     *block_power_time = cpu_timer_destroy(&timer);
 
@@ -479,4 +442,336 @@ void naive_seq_lib_baseline(
     }
 
     mkl_free(U);
+}
+
+int load_plink_naive_seq(
+    const char *prefix, double *load_time,
+    MKL_INT *out_N, MKL_INT *out_M, MKL_INT *out_nnz,
+    MKL_INT **out_row_ptr, MKL_INT **out_col_ind,
+    double **out_values, bool print_time
+) {
+    CPUTimer timer;
+    cpu_timer_init(&timer, "Load data time (mmap)", print_time);
+
+    char path_buf[512];
+
+    // --- STEP 1: Parse global N and M ---
+    snprintf(path_buf, sizeof(path_buf), "%s/data.fam", prefix);
+    MKL_INT N = count_file_lines(path_buf);
+
+    snprintf(path_buf, sizeof(path_buf), "%s/data.bim", prefix);
+    MKL_INT M = count_file_lines(path_buf);
+
+    if (N <= 0 || M <= 0) return -1;
+
+    size_t bytes_per_snp = ((size_t)N + 3) / 4;
+    size_t total_bytes   = (size_t)M * bytes_per_snp;
+    off_t  file_req_size = 3 + (off_t)total_bytes;
+
+    // --- STEP 2: Open .bed, Validate Header & Size, and mmap ---
+    snprintf(path_buf, sizeof(path_buf), "%s/data.bed", prefix);
+    int fd = open(path_buf, O_RDONLY);
+    if (fd < 0) return -2;
+
+    unsigned char header[3];
+    if (pread(fd, header, 3, 0) != 3 ||
+        header[0] != 0x6C || header[1] != 0x1B || header[2] != 0x01) {
+        close(fd);
+        return -3;
+    }
+
+    // Verify file bounds before mmap so a truncated .bed cannot trigger SIGBUS
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < file_req_size) {
+        close(fd);
+        return -5;
+    }
+
+    // Offset 0 is always page-aligned; skip the 3-byte magic header via pointer arithmetic
+    size_t map_len = (size_t)file_req_size;
+    void *mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd); // File descriptor can be closed immediately after mmap
+    if (mapped == MAP_FAILED) {
+        return -4;
+    }
+
+    #ifdef POSIX_MADV_SEQUENTIAL
+        posix_madvise(mapped, map_len, POSIX_MADV_SEQUENTIAL);
+    #endif
+
+    const unsigned char *raw_buf = (const unsigned char *)mapped + 3;
+
+    // --- STEP 3: Build CSR Matrix Directly from Mapped Pages ---
+    MKL_INT *row_counts = (MKL_INT *)calloc((size_t)N, sizeof(MKL_INT));
+    if (!row_counts) {
+        munmap(mapped, map_len);
+        return -4;
+    }
+
+    const MKL_INT full_bytes = N / 4;
+    const MKL_INT tail_base  = full_bytes * 4;
+    MKL_INT total_nnz = 0;
+
+    // Pass 1: Count non-zeros per sample row (4 samples unpacked per byte)
+    for (MKL_INT j = 0; j < M; ++j) {
+        const unsigned char *snp_ptr = raw_buf + (size_t)j * bytes_per_snp;
+
+        for (MKL_INT b = 0; b < full_bytes; ++b) {
+            uint8_t byte = snp_ptr[b];
+            MKL_INT i = b * 4;
+
+            // Bit 1 is set iff genotype is 0b10 (1.0) or 0b11 (2.0)
+            uint8_t c0 = (byte >> 1) & 0x01;
+            uint8_t c1 = (byte >> 3) & 0x01;
+            uint8_t c2 = (byte >> 5) & 0x01;
+            uint8_t c3 = (byte >> 7) & 0x01;
+
+            row_counts[i]     += c0;
+            row_counts[i + 1] += c1;
+            row_counts[i + 2] += c2;
+            row_counts[i + 3] += c3;
+            total_nnz += (c0 + c1 + c2 + c3);
+        }
+
+        if (tail_base < N) {
+            uint8_t last_byte = snp_ptr[full_bytes];
+            for (MKL_INT i = tail_base; i < N; ++i) {
+                uint8_t c = (last_byte >> ((i - tail_base) * 2 + 1)) & 0x01;
+                row_counts[i] += c;
+                total_nnz += c;
+            }
+        }
+    }
+
+    // Allocate output CSR arrays
+    MKL_INT *row_ptr  = (MKL_INT *)malloc(((size_t)N + 1) * sizeof(MKL_INT));
+    MKL_INT *col_ind  = (MKL_INT *)malloc((total_nnz > 0 ? (size_t)total_nnz : 1) * sizeof(MKL_INT));
+    double  *values   = (double *)malloc((total_nnz > 0 ? (size_t)total_nnz : 1) * sizeof(double));
+    MKL_INT *curr_pos = (MKL_INT *)malloc((size_t)N * sizeof(MKL_INT));
+
+    if (!row_ptr || !col_ind || !values || !curr_pos) {
+        free(row_counts);
+        free(row_ptr);
+        free(col_ind);
+        free(values);
+        free(curr_pos);
+        munmap(mapped, map_len);
+        return -4;
+    }
+
+    row_ptr[0] = 0;
+    for (MKL_INT i = 0; i < N; ++i) {
+        row_ptr[i + 1] = row_ptr[i] + row_counts[i];
+        curr_pos[i] = row_ptr[i];
+    }
+    free(row_counts);
+
+    #ifdef POSIX_MADV_SEQUENTIAL
+        posix_madvise(mapped, map_len, POSIX_MADV_SEQUENTIAL);
+    #endif
+
+    // Pass 2: Populate column indices [0 .. M - 1] and values
+    static const double GENO_LUT[4] = {0.0, 0.0, 1.0, 2.0};
+
+    for (MKL_INT j = 0; j < M; ++j) {
+        const unsigned char *snp_ptr = raw_buf + (size_t)j * bytes_per_snp;
+
+        for (MKL_INT b = 0; b < full_bytes; ++b) {
+            uint8_t byte = snp_ptr[b];
+            MKL_INT i = b * 4;
+
+            uint8_t b0 = byte & 0x03;
+            uint8_t b1 = (byte >> 2) & 0x03;
+            uint8_t b2 = (byte >> 4) & 0x03;
+            uint8_t b3 = (byte >> 6) & 0x03;
+
+            if (b0 & 0x02) {
+                MKL_INT idx = curr_pos[i]++;
+                col_ind[idx] = j;
+                values[idx]  = GENO_LUT[b0];
+            }
+            if (b1 & 0x02) {
+                MKL_INT idx = curr_pos[i + 1]++;
+                col_ind[idx] = j;
+                values[idx]  = GENO_LUT[b1];
+            }
+            if (b2 & 0x02) {
+                MKL_INT idx = curr_pos[i + 2]++;
+                col_ind[idx] = j;
+                values[idx]  = GENO_LUT[b2];
+            }
+            if (b3 & 0x02) {
+                MKL_INT idx = curr_pos[i + 3]++;
+                col_ind[idx] = j;
+                values[idx]  = GENO_LUT[b3];
+            }
+        }
+
+        if (tail_base < N) {
+            uint8_t last_byte = snp_ptr[full_bytes];
+            for (MKL_INT i = tail_base; i < N; ++i) {
+                uint8_t bits = (last_byte >> ((i - tail_base) * 2)) & 0x03;
+                if (bits & 0x02) {
+                    MKL_INT idx = curr_pos[i]++;
+                    col_ind[idx] = j;
+                    values[idx]  = GENO_LUT[bits];
+                }
+            }
+        }
+    }
+
+    munmap(mapped, map_len);
+    free(curr_pos);
+
+    *load_time   = cpu_timer_destroy(&timer);
+    *out_N       = N;
+    *out_M       = M;
+    *out_nnz     = total_nnz;
+    *out_row_ptr = row_ptr;
+    *out_col_ind = col_ind;
+    *out_values  = values;
+
+    return 0;
+}
+
+int save_dist_mat_bin_naive_seq(
+    const char *file_path, const MKL_INT N,
+    const unsigned int seed, const int d,
+    const int n_iter, const MKL_INT num_K_nbs,
+    const MKL_INT *K_nb, double *save_time,
+    bool print_time
+) {
+    CPUTimer timer;
+    cpu_timer_init(&timer, "Save KNN indices", print_time);
+
+    // Header format: N (int32_t), seed (uint32_t), d (int32_t), n_iter (int32_t), num_K_nbs (int32_t)
+    const size_t header_size = 5 * sizeof(int32_t); // 20 bytes
+
+    int fd = open(file_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        perror("Failed to create binary output file");
+        return 1;
+    }
+
+    // 1. Write 20-byte binary header
+    int32_t  N_32         = (int32_t)N;
+    uint32_t seed_32      = (uint32_t)seed;
+    int32_t  d_32         = (int32_t)d;
+    int32_t  n_iter_32    = (int32_t)n_iter;
+    int32_t  num_K_nbs_32 = (int32_t)num_K_nbs;
+
+    char header_buf[20];
+    char *ptr = header_buf;
+    memcpy(ptr, &N_32,         sizeof(int32_t));  ptr += sizeof(int32_t);
+    memcpy(ptr, &seed_32,      sizeof(uint32_t)); ptr += sizeof(uint32_t);
+    memcpy(ptr, &d_32,         sizeof(int32_t));  ptr += sizeof(int32_t);
+    memcpy(ptr, &n_iter_32,    sizeof(int32_t));  ptr += sizeof(int32_t);
+    memcpy(ptr, &num_K_nbs_32, sizeof(int32_t));
+
+    if (write(fd, header_buf, header_size) != (ssize_t)header_size) {
+        perror("Error writing header");
+        close(fd);
+        return 1;
+    }
+
+    // 2. Convert MKL_INT indices to int32_t buffer and write sequentially
+    size_t total_elements = (size_t)N * (size_t)num_K_nbs;
+    if (total_elements > 0) {
+        int32_t *K_nb_32 = (int32_t *)malloc(total_elements * sizeof(int32_t));
+        if (!K_nb_32) {
+            fprintf(stderr, "Failed to allocate int32_t conversion buffer\n");
+            close(fd);
+            return 1;
+        }
+
+        for (size_t i = 0; i < total_elements; ++i) {
+            K_nb_32[i] = (int32_t)K_nb[i];
+        }
+
+        size_t total_bytes   = total_elements * sizeof(int32_t);
+        size_t bytes_written = 0;
+        const char *byte_ptr = (const char *)K_nb_32;
+
+        while (bytes_written < total_bytes) {
+            ssize_t ret = write(
+                fd, byte_ptr + bytes_written,
+                total_bytes - bytes_written
+            );
+            if (ret <= 0) {
+                perror("Error writing payload");
+                free(K_nb_32);
+                close(fd);
+                return 1;
+            }
+            bytes_written += (size_t)ret;
+        }
+
+        free(K_nb_32);
+    }
+
+    close(fd);
+
+    printf("Successfully saved K-nearest neighbor indices (int32_t) to %s\n", file_path);
+    *save_time = cpu_timer_destroy(&timer);
+
+    return 0;
+}
+
+int run_naive_seq(
+    const int rank, const int world_size, const int d,
+    const int n_iter, const unsigned int seed,
+    const MKL_INT num_K_nbs, const char *read_prefix,
+    const char *save_path, double *load_data_time,
+    double *block_power_time, double *knn_time,
+    double *save_time, MKL_INT *N_glob_out,
+    MKL_INT *M_glob_out, MKL_INT *nnz_out
+) {
+    if (world_size > 1) {
+        printf("This only works for np=1, but found rank=%d and np=%d\n", rank, world_size);
+        exit(1);
+    }
+
+    MKL_INT N, M, nnz;
+    MKL_INT *row_ptr;
+    MKL_INT *col_ind;
+    double  *values;
+
+    int err_data = load_plink_naive_seq(
+        read_prefix, load_data_time,
+        &N, &M, &nnz, &row_ptr,
+        &col_ind, &values, true
+    );
+
+    if (err_data) {
+        if (row_ptr) free(row_ptr);
+        if (col_ind) free(col_ind);
+        if (values) free(values);
+        return err_data;
+    }
+
+    // Allocate output matrix D_final (N x d)
+    MKL_INT *K_nb = (MKL_INT*)aligned_alloc_64((size_t)N * num_K_nbs * sizeof(MKL_INT));
+
+    calculate_naive_seq(
+        N, M, d, n_iter, num_K_nbs,
+        row_ptr, col_ind, values, K_nb,
+        block_power_time, knn_time, true, seed
+    );
+
+    int save_err = save_dist_mat_bin_naive_seq(
+        save_path, N, seed, d, n_iter,
+        num_K_nbs, K_nb, save_time, true
+    );
+
+    // 5. Memory Cleanup
+    mkl_free(K_nb);
+    free(row_ptr);
+    free(col_ind);
+    free(values);
+
+    *N_glob_out = N;
+    *M_glob_out = M;
+    *nnz_out = nnz;
+
+    return save_err;
 }
