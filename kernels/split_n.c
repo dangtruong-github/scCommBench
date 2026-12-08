@@ -100,8 +100,8 @@ void block_power_iter_split_n(
     const MKL_INT N_local, const MKL_INT M, const int d,
     const int n_iter, const MKL_INT *row_ptr,
     const MKL_INT *col_ind, const double *values,
-    double *U_local, unsigned int random_state,
-    bool print_time
+    const char *log_dir, double *U_local,
+    unsigned int random_state, bool print_time
 ) {
     if (M <= 0 || d <= 0) return;
 
@@ -179,6 +179,7 @@ void block_power_iter_split_n(
     vslDeleteStream(&stream);
 
     orthonormalize_local_v(M, d, V, Vt_R);
+    mem_tracker_log(rank, log_dir, "03b_power_init_V");
 
     for (int iter = 0; iter < n_iter; ++iter) {
         // Step 1: Local Forward Pass U_local = X_local @ V (N_local x d, zero MPI)
@@ -297,6 +298,8 @@ void block_power_iter_split_n(
         cpu_timer_init(&timer, "Step 3: Local Cholesky QR", print_time);
         orthonormalize_local_v(M, d, V, Vt_R);
         cpu_timer_destroy(&timer);
+
+        mem_tracker_log_iter(rank, log_dir, "04_power_iter", iter);
     }
 
     // Step 4: Final Local Rayleigh-Ritz Projection U_local = X_local @ V (zero MPI)
@@ -346,6 +349,7 @@ void block_power_iter_split_n(
 #endif
     }
 
+    mem_tracker_log(rank, log_dir, "04b_power_before_free");
     mkl_free(V);
     mkl_free(Vt_R);
 }
@@ -358,7 +362,7 @@ void block_power_iter_split_n(
 void knn_extract_split_n(
     const MKL_INT N, const MKL_INT N_start,
     const MKL_INT N_end, const int d,
-    const MKL_INT num_K_nbs,
+    const MKL_INT num_K_nbs, const char *log_dir,
     const double *U_local, MKL_INT *K_nbs
 ) {
     int rank = 0, world_size = 1;
@@ -449,6 +453,8 @@ void knn_extract_split_n(
             MPI_Abort(MPI_COMM_WORLD, -1);
         }
     }
+
+    mem_tracker_log(rank, log_dir, "05_knn_buffers_allocated");
 
     // 3. Stream source slices from each rank and update local top-K heaps
     for (int src = 0; src < world_size; ++src) {
@@ -547,6 +553,8 @@ void knn_extract_split_n(
 #endif
     }
 
+    mem_tracker_log(rank, log_dir, "06_knn_before_free");
+
     if (U_recv_buf) mkl_free(U_recv_buf);
     if (Dist_block) mkl_free(Dist_block);
     if (all_heaps)  mkl_free(all_heaps);
@@ -561,7 +569,8 @@ void calculate_split_n(
     const int d, const int n_iter,
     const MKL_INT num_K_nbs, const MKL_INT *row_ptr,
     const MKL_INT *col_ind, const double *values,
-    MKL_INT *K_nb, double *block_power_time, double *knn_time,
+    const char *log_dir, MKL_INT *K_nb,
+    double *block_power_time, double *knn_time,
     bool print_result, const unsigned int seed
 ) {
     CPUTimer timer;
@@ -579,14 +588,17 @@ void calculate_split_n(
         MPI_Abort(MPI_COMM_WORLD, -1);
     }
 
+    mem_tracker_log(rank, log_dir, "03a_calc_D_local_alloc");
+
     // 2. Execute Row-Partitioned Block Power Iteration
     printf("=== Running Row-Split Block Power Iteration (%d iterations, d=%d) of rank=%d ===\n",
            n_iter, d, rank);
 
     cpu_timer_init(&timer, "Block Power Iteration", print_result);
     block_power_iter_split_n(
-        N_local, M_global, d, n_iter, row_ptr,
-        col_ind, values, D_local, seed, print_result
+        N_local, M_global, d, n_iter,
+        row_ptr, col_ind, values, log_dir,
+        D_local, seed, print_result
     );
     *block_power_time = cpu_timer_destroy(&timer);
 
@@ -597,7 +609,7 @@ void calculate_split_n(
            (long long)N_local, (long long)N, rank);
 
     cpu_timer_init(&timer, "KNN", print_result);
-    knn_extract_split_n(N, N_start, N_end, d, num_K_nbs, D_local, K_nb);
+    knn_extract_split_n(N, N_start, N_end, d, num_K_nbs, log_dir, D_local, K_nb);
     *knn_time = cpu_timer_destroy(&timer);
 
     printf("Distance matrix computation of rank %d completed in: %.4f seconds\n\n", rank, *knn_time);
@@ -617,13 +629,13 @@ void calculate_split_n(
 }
 
 int load_plink_split_n(
-    const char *prefix, const int rank,
-    const int world_size, double *load_time,
-    MKL_INT *out_N_glob, MKL_INT *out_N_start,
-    MKL_INT *out_N_end, MKL_INT *out_M_glob,
-    MKL_INT *out_nnz, MKL_INT **out_row_ptr,
-    MKL_INT **out_col_ind, double **out_values,
-    bool print_time
+    const char *prefix, const char *log_dir,
+    const int rank, const int world_size,
+    double *load_time, MKL_INT *out_N_glob,
+    MKL_INT *out_N_start, MKL_INT *out_N_end,
+    MKL_INT *out_M_glob, MKL_INT *out_nnz,
+    MKL_INT **out_row_ptr, MKL_INT **out_col_ind,
+    double **out_values, bool print_time
 ) {
     CPUTimer timer;
     cpu_timer_init(&timer, "Load data time (mmap split_n)", print_time);
@@ -825,6 +837,7 @@ int load_plink_split_n(
         }
     }
 
+    mem_tracker_log(rank, log_dir, "02_load_plink_before_munmap");
     munmap(mapped, total_bed_size);
     free(curr_pos);
 
@@ -842,12 +855,12 @@ int load_plink_split_n(
 }
 
 int save_dist_mat_bin_split_n(
-    const char *file_path, const MKL_INT N,
-    const MKL_INT N_start, const MKL_INT N_end,
-    const unsigned int seed, const int d,
-    const int n_iter, const MKL_INT num_K_nbs,
-    const MKL_INT *K_nb, const int rank,
-    double *save_time, bool print_time
+    const char *file_path, const char *log_dir,
+    const MKL_INT N, const MKL_INT N_start,
+    const MKL_INT N_end, const unsigned int seed,
+    const int d, const int n_iter,
+    const MKL_INT num_K_nbs, const MKL_INT *K_nb,
+    const int rank, double *save_time, bool print_time
 ) {
     CPUTimer timer;
     cpu_timer_init(&timer, "Save KNN indices", print_time);
@@ -929,6 +942,7 @@ int save_dist_mat_bin_split_n(
         }
 
         close(fd);
+        mem_tracker_log(rank, log_dir, "08_save_bin_with_int32_buf");
         free(K_nb_32);
     }
 
@@ -944,27 +958,32 @@ int run_split_n(
     const int rank, const int world_size, const int d,
     const int n_iter, const unsigned int seed,
     const MKL_INT num_K_nbs, const char *read_prefix,
-    const char *save_path, double *load_data_time,
-    double *block_power_time, double *knn_time,
-    double *save_time, MKL_INT *N_glob_out,
-    MKL_INT *M_glob_out, MKL_INT *nnz_out
+    const char *save_path, const char *log_dir,
+    double *load_data_time, double *block_power_time,
+    double *knn_time, double *save_time,
+    MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
 ) {
+    mem_tracker_log(rank, log_dir, "01_start");
+
     MKL_INT  N = 0, N_start = 0, N_end = 0, M_global = 0, local_nnz = 0;
     MKL_INT *row_ptr = NULL;
     MKL_INT *col_ind = NULL;
     double  *values  = NULL;
 
     int err_data = load_plink_split_n(
-        read_prefix, rank, world_size,
+        read_prefix, log_dir, rank, world_size,
         load_data_time, &N, &N_start, &N_end,
         &M_global, &local_nnz, &row_ptr,
         &col_ind, &values, rank == 0
     );
 
+    mem_tracker_log(rank, log_dir, "03_after_load_plink");
+
     if (err_data) {
         if (row_ptr) free(row_ptr);
         if (col_ind) free(col_ind);
         if (values)  free(values);
+        mem_tracker_finish(rank, log_dir, world_size);
         return err_data;
     }
 
@@ -976,13 +995,16 @@ int run_split_n(
     calculate_split_n(
         N, N_start, N_end, M_global, rank, world_size,
         d, n_iter, num_K_nbs, row_ptr, col_ind,
-        values, K_nb, block_power_time,
+        values, log_dir, K_nb, block_power_time,
         knn_time, rank == 0, seed
     );
 
+    mem_tracker_log(rank, log_dir, "07_after_calculate_split_n");
+
     int save_err = save_dist_mat_bin_split_n(
-        save_path, N, N_start, N_end, seed, d, n_iter,
-        num_K_nbs, K_nb, rank, save_time, rank == 0
+        save_path, log_dir, N, N_start, N_end,
+        seed, d, n_iter, num_K_nbs, K_nb,
+        rank, save_time, rank == 0
     );
 
     // Sum local_nnz across ranks so nnz_out matches global NNZ reported by run_split_m
@@ -998,5 +1020,6 @@ int run_split_n(
     *M_glob_out = M_global;
     *nnz_out    = global_nnz;
 
+    mem_tracker_finish(rank, log_dir, world_size);
     return save_err;
 }

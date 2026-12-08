@@ -192,8 +192,8 @@ void block_power_iter_split_nm(
     const MKL_INT N_local, const MKL_INT M_local, const int d,
     const int n_iter, const MKL_INT *row_ptr,
     const MKL_INT *col_ind, const double *values,
-    double *U_local, const int col_id,
-    MPI_Comm row_comm, MPI_Comm col_comm,
+    const char *log_dir, double *U_local,
+    const int col_id, MPI_Comm row_comm, MPI_Comm col_comm,
     unsigned int random_state, bool print_time
 ) {
     if (d <= 0) return;
@@ -251,8 +251,18 @@ void block_power_iter_split_nm(
         );
     }
 
+    // Check per-rank node RAM budget before allocating V_local (M_local x d) and Vt_R (d x d)
+    const size_t v_elems       = (M_local > 0) ? ((size_t)M_local * (size_t)d) : 0;
+    const size_t v_total_bytes = (v_elems + (size_t)d * (size_t)d) * sizeof(double);
+    const size_t cur_avail_ram = get_available_ram_bytes();
+    const size_t per_rank_ram  = cur_avail_ram / (size_t)local_ranks;
+    if (cur_avail_ram > 0 && v_total_bytes > per_rank_ram) {
+        fprintf(stderr, "[Rank %d] V_local + Vt_R (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
+                rank, v_total_bytes, per_rank_ram);
+        MPI_Abort(MPI_COMM_WORLD, -1);
+    }
+
     // Allocate V_local (M_local x d) on 64-byte aligned heap
-    const size_t v_elems = (M_local > 0) ? ((size_t)M_local * (size_t)d) : 0;
     double *V_local = (v_elems > 0) ? (double *)aligned_alloc_64(v_elems * sizeof(double)) : NULL;
     double *Vt_R    = (double *)aligned_alloc_64((size_t)d * (size_t)d * sizeof(double));
     if ((v_elems > 0 && !V_local) || !Vt_R) {
@@ -273,6 +283,7 @@ void block_power_iter_split_nm(
     }
 
     orthonormalize_v_2d(M_local, d, V_local, Vt_R, row_comm);
+    mem_tracker_log(rank, log_dir, "03b_power_init_V");
 
     for (int iter = 0; iter < n_iter; ++iter) {
         // Step 1a: Local Forward Pass U_partial = X_local @ V_local (N_local x d)
@@ -404,6 +415,8 @@ void block_power_iter_split_nm(
         cpu_timer_init(&timer, "Step 3: 2D Cholesky QR", print_time);
         orthonormalize_v_2d(M_local, d, V_local, Vt_R, row_comm);
         cpu_timer_destroy(&timer);
+
+        mem_tracker_log_iter(rank, log_dir, "04_power_iter", iter);
     }
 
     // Step 4a: Final Rayleigh-Ritz Projection U_partial = X_local @ V_local
@@ -462,6 +475,7 @@ void block_power_iter_split_nm(
 #endif
     }
 
+    mem_tracker_log(rank, log_dir, "04b_power_before_free");
     if (V_local) mkl_free(V_local);
     if (Vt_R)    mkl_free(Vt_R);
 }
@@ -477,8 +491,9 @@ void knn_extract_split_nm(
     const MKL_INT N, const MKL_INT N_start,
     const MKL_INT N_end, const MKL_INT sub_start_off,
     const MKL_INT sub_end_off, const int d,
-    const MKL_INT num_K_nbs, const double *U_local,
-    MKL_INT *K_nbs_sub, const Grid2D *grid
+    const MKL_INT num_K_nbs, const char *log_dir,
+    const double *U_local, MKL_INT *K_nbs_sub,
+    const Grid2D *grid
 ) {
     int rank = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -493,6 +508,17 @@ void knn_extract_split_nm(
 #ifdef POSIX_MADV_SEQUENTIAL
         advise_mmap_range(K_nbs_sub, (size_t)N_sub * (size_t)num_K_nbs * sizeof(MKL_INT), POSIX_MADV_SEQUENTIAL);
 #endif
+    }
+
+    // Check per-rank node RAM budget before allocating norm buffers
+    const int    local_ranks      = get_local_node_ranks();
+    const size_t avail_ram        = get_available_ram_bytes();
+    const size_t per_rank_ram     = avail_ram / (size_t)local_ranks;
+    const size_t norm_alloc_bytes = ((size_t)N + (N_local > 0 ? (size_t)N_local : 0)) * sizeof(double);
+    if (avail_ram > 0 && norm_alloc_bytes > per_rank_ram) {
+        fprintf(stderr, "[Rank %d] kNN norm buffers (%zu bytes) exceed per-rank available RAM (%zu bytes)\n",
+                rank, norm_alloc_bytes, per_rank_ram);
+        MPI_Abort(MPI_COMM_WORLD, -1);
     }
 
     // 1. Gather global squared row norms across col_comm (size P_r)
@@ -537,9 +563,8 @@ void knn_extract_split_nm(
     free(displs);
 
     // 2. Size query-row tile (B_TILE) and source-row tile (SRC_TILE) to per-rank RAM budget
-    const int    local_ranks     = get_local_node_ranks();
-    const size_t avail_ram       = get_available_ram_bytes();
-    const size_t per_rank_budget = (avail_ram / (size_t)local_ranks) / 4; // <= 25% free RAM
+    const size_t cur_avail_ram   = get_available_ram_bytes();
+    const size_t per_rank_budget = (cur_avail_ram / (size_t)local_ranks) / 4; // <= 25% free RAM
 
     MKL_INT src_tile = (MKL_INT)(per_rank_budget / (2 * ((size_t)256 * sizeof(double) + (size_t)d * sizeof(double))));
     if (src_tile < 256)   src_tile = 256;
@@ -553,20 +578,42 @@ void knn_extract_split_nm(
 
     const MKL_INT B_TILE = (N_sub > 0 && N_sub < max_b_tile) ? N_sub : max_b_tile;
 
+    // Check per-rank node RAM budget before allocating heaps + streaming tiles
+    const size_t stream_alloc_bytes =
+        (size_t)src_tile * (size_t)d * sizeof(double) +
+        (N_sub > 0
+            ? ((size_t)N_sub * (size_t)actual_k * sizeof(DistPair) +
+               (size_t)N_sub * sizeof(MKL_INT) +
+               (size_t)B_TILE * (size_t)src_tile * sizeof(double))
+            : 0);
+    const size_t cur_per_rank_ram = cur_avail_ram / (size_t)local_ranks;
+    if (cur_avail_ram > 0 && stream_alloc_bytes > cur_per_rank_ram) {
+        fprintf(stderr, "[Rank %d] kNN streaming buffers (%zu bytes) exceed per-rank available RAM (%zu bytes)\n",
+                rank, stream_alloc_bytes, cur_per_rank_ram);
+        MPI_Abort(MPI_COMM_WORLD, -1);
+    }
+
     DistPair *all_heaps  = NULL;
     MKL_INT  *heap_sizes = NULL;
     double   *Dist_block = NULL;
     double   *U_recv_buf = (double *)aligned_alloc_64((size_t)src_tile * (size_t)d * sizeof(double));
+    if (!U_recv_buf) {
+        fprintf(stderr, "[Rank %d] Failed to allocate kNN U_recv_buf (%zu bytes)\n",
+                rank, (size_t)src_tile * (size_t)d * sizeof(double));
+        MPI_Abort(MPI_COMM_WORLD, -1);
+    }
 
     if (N_sub > 0) {
         all_heaps  = (DistPair *)aligned_alloc_64((size_t)N_sub * (size_t)actual_k * sizeof(DistPair));
         heap_sizes = (MKL_INT *)calloc((size_t)N_sub, sizeof(MKL_INT));
         Dist_block = (double *)aligned_alloc_64((size_t)B_TILE * (size_t)src_tile * sizeof(double));
-        if (!all_heaps || !heap_sizes || !Dist_block || !U_recv_buf) {
+        if (!all_heaps || !heap_sizes || !Dist_block) {
             fprintf(stderr, "[Rank %d] Failed to allocate kNN streaming buffers\n", rank);
             MPI_Abort(MPI_COMM_WORLD, -1);
         }
     }
+
+    mem_tracker_log(rank, log_dir, "05_knn_buffers_allocated");
 
     const double *U_query_sub = (N_sub > 0) ? (U_local + (size_t)sub_start_off * (size_t)d) : NULL;
 
@@ -666,6 +713,8 @@ void knn_extract_split_nm(
 #endif
     }
 
+    mem_tracker_log(rank, log_dir, "06_knn_before_free");
+
     if (U_recv_buf) mkl_free(U_recv_buf);
     if (Dist_block) mkl_free(Dist_block);
     if (all_heaps)  mkl_free(all_heaps);
@@ -674,16 +723,19 @@ void knn_extract_split_nm(
 }
 
 int load_plink_split_nm(
-    const char *prefix, const Grid2D *grid,
-    const MKL_INT N, const MKL_INT M_global,
-    double *load_time, MKL_INT *out_N_start,
-    MKL_INT *out_N_end, MKL_INT *out_M_local,
-    MKL_INT *out_nnz, MKL_INT **out_row_ptr,
-    MKL_INT **out_col_ind, double **out_values,
-    bool print_time
+    const char *prefix, const char *log_dir,
+    const Grid2D *grid, const MKL_INT N,
+    const MKL_INT M_global, double *load_time,
+    MKL_INT *out_N_start, MKL_INT *out_N_end,
+    MKL_INT *out_M_local, MKL_INT *out_nnz,
+    MKL_INT **out_row_ptr, MKL_INT **out_col_ind,
+    double **out_values, bool print_time
 ) {
     CPUTimer timer;
     cpu_timer_init(&timer, "Load data time (mmap split_nm)", print_time);
+
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
     char path_buf[512];
 
@@ -760,6 +812,18 @@ int load_plink_split_nm(
     const unsigned char *raw_buf = (const unsigned char *)mapped + page_delta;
 
     // --- STEP 3: Build Local (N_local x M_local) CSR Directly from Mapped Tile ---
+    const int    local_ranks      = get_local_node_ranks();
+    const size_t avail_ram        = get_available_ram_bytes();
+    const size_t per_rank_ram     = avail_ram / (size_t)local_ranks;
+    const size_t row_counts_bytes = (size_t)N_local * sizeof(MKL_INT);
+
+    if (avail_ram > 0 && row_counts_bytes > per_rank_ram) {
+        fprintf(stderr, "[Rank %d] row_counts (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
+                rank, row_counts_bytes, per_rank_ram);
+        munmap(mapped, map_len);
+        return -4;
+    }
+
     MKL_INT *row_counts = (MKL_INT *)calloc((size_t)N_local, sizeof(MKL_INT));
     if (!row_counts) {
         munmap(mapped, map_len);
@@ -803,9 +867,26 @@ int load_plink_split_nm(
         }
     }
 
+    // Check per-rank node RAM budget before allocating CSR arrays + scratch cursor
+    const size_t nnz_alloc_elems = (total_nnz > 0) ? (size_t)total_nnz : 1;
+    const size_t csr_alloc_bytes =
+        ((size_t)N_local + 1) * sizeof(MKL_INT) +
+        nnz_alloc_elems * (sizeof(MKL_INT) + sizeof(double)) +
+        (size_t)N_local * sizeof(MKL_INT);
+
+    const size_t cur_avail_ram    = get_available_ram_bytes();
+    const size_t cur_per_rank_ram = cur_avail_ram / (size_t)local_ranks;
+    if (cur_avail_ram > 0 && csr_alloc_bytes > cur_per_rank_ram) {
+        fprintf(stderr, "[Rank %d] Local CSR allocation (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
+                rank, csr_alloc_bytes, cur_per_rank_ram);
+        free(row_counts);
+        munmap(mapped, map_len);
+        return -4;
+    }
+
     MKL_INT *row_ptr  = (MKL_INT *)malloc(((size_t)N_local + 1) * sizeof(MKL_INT));
-    MKL_INT *col_ind  = (MKL_INT *)malloc((total_nnz > 0 ? (size_t)total_nnz : 1) * sizeof(MKL_INT));
-    double  *values   = (double *)malloc((total_nnz > 0 ? (size_t)total_nnz : 1) * sizeof(double));
+    MKL_INT *col_ind  = (MKL_INT *)malloc(nnz_alloc_elems * sizeof(MKL_INT));
+    double  *values   = (double *)malloc(nnz_alloc_elems * sizeof(double));
     MKL_INT *curr_pos = (MKL_INT *)malloc((size_t)N_local * sizeof(MKL_INT));
 
     if (!row_ptr || !col_ind || !values || !curr_pos) {
@@ -875,6 +956,7 @@ int load_plink_split_nm(
         }
     }
 
+    mem_tracker_log(rank, log_dir, "02_load_plink_before_munmap");
     munmap(mapped, map_len);
     free(curr_pos);
 
@@ -891,12 +973,12 @@ int load_plink_split_nm(
 }
 
 int save_dist_mat_bin_split_nm(
-    const char *file_path, const MKL_INT N,
-    const MKL_INT global_sub_start, const MKL_INT N_sub,
-    const unsigned int seed, const int d,
-    const int n_iter, const MKL_INT num_K_nbs,
-    const MKL_INT *K_nb_sub, const int rank,
-    double *save_time, bool print_time
+    const char *file_path, const char *log_dir,
+    const MKL_INT N, const MKL_INT global_sub_start,
+    const MKL_INT N_sub, const unsigned int seed,
+    const int d, const int n_iter,
+    const MKL_INT num_K_nbs, const MKL_INT *K_nb_sub,
+    const int rank, double *save_time, bool print_time
 ) {
     CPUTimer timer;
     cpu_timer_init(&timer, "Save KNN indices", print_time);
@@ -938,7 +1020,17 @@ int save_dist_mat_bin_split_nm(
     // 2. Each rank writes its disjoint [global_sub_start, global_sub_start + N_sub) slice
     const size_t total_elements = (N_sub > 0) ? ((size_t)N_sub * (size_t)num_K_nbs) : 0;
     if (total_elements > 0) {
-        int32_t *K_nb_32 = (int32_t *)malloc(total_elements * sizeof(int32_t));
+        const size_t total_bytes  = total_elements * sizeof(int32_t);
+        const int    local_ranks  = get_local_node_ranks();
+        const size_t avail_ram    = get_available_ram_bytes();
+        const size_t per_rank_ram = avail_ram / (size_t)local_ranks;
+        if (avail_ram > 0 && total_bytes > per_rank_ram) {
+            fprintf(stderr, "[Rank %d] int32_t output buffer (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
+                    rank, total_bytes, per_rank_ram);
+            return 1;
+        }
+
+        int32_t *K_nb_32 = (int32_t *)malloc(total_bytes);
         if (!K_nb_32) {
             fprintf(stderr, "Rank %d failed to allocate int32_t conversion buffer\n", rank);
             return 1;
@@ -957,7 +1049,6 @@ int save_dist_mat_bin_split_nm(
         }
 
         off_t       target_offset = (off_t)header_size + ((off_t)global_sub_start * (off_t)num_K_nbs * (off_t)sizeof(int32_t));
-        size_t      total_bytes   = total_elements * sizeof(int32_t);
         size_t      bytes_written = 0;
         const char *byte_ptr      = (const char *)K_nb_32;
 
@@ -977,6 +1068,7 @@ int save_dist_mat_bin_split_nm(
         }
 
         close(fd);
+        mem_tracker_log(rank, log_dir, "08_save_bin_with_int32_buf");
         free(K_nb_32);
     }
 
@@ -992,11 +1084,13 @@ int run_split_nm(
     const int rank, const int world_size, const int d,
     const int n_iter, const unsigned int seed,
     const MKL_INT num_K_nbs, const char *read_prefix,
-    const char *save_path, double *load_data_time,
-    double *block_power_time, double *knn_time,
-    double *save_time, MKL_INT *N_glob_out,
-    MKL_INT *M_glob_out, MKL_INT *nnz_out
+    const char *save_path, const char *log_dir,
+    double *load_data_time, double *block_power_time,
+    double *knn_time, double *save_time,
+    MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
 ) {
+    mem_tracker_log(rank, log_dir, "01_start");
+
     char path_buf[512];
     MKL_INT N = 0, M_global = 0;
 
@@ -1012,7 +1106,10 @@ int run_split_nm(
     MPI_Bcast(&N, 1, MPI_MKL_INT, 0, MPI_COMM_WORLD);
     MPI_Bcast(&M_global, 1, MPI_MKL_INT, 0, MPI_COMM_WORLD);
 
-    if (N <= 0 || M_global <= 0) return -1;
+    if (N <= 0 || M_global <= 0) {
+        mem_tracker_finish(rank, log_dir, world_size);
+        return -1;
+    }
 
     Grid2D grid;
     init_2d_grid(rank, world_size, N, M_global, &grid);
@@ -1029,17 +1126,20 @@ int run_split_nm(
     double  *values  = NULL;
 
     int err_data = load_plink_split_nm(
-        read_prefix, &grid, N, M_global,
+        read_prefix, log_dir, &grid, N, M_global,
         load_data_time, &N_start, &N_end,
         &M_local, &local_nnz, &row_ptr,
         &col_ind, &values, rank == 0
     );
+
+    mem_tracker_log(rank, log_dir, "03_after_load_plink");
 
     if (err_data) {
         if (row_ptr) free(row_ptr);
         if (col_ind) free(col_ind);
         if (values)  free(values);
         free_2d_grid(&grid);
+        mem_tracker_finish(rank, log_dir, world_size);
         return err_data;
     }
 
@@ -1052,17 +1152,31 @@ int run_split_nm(
     // 3. Execute 2D Block Power Iteration
     CPUTimer timer;
     const size_t d_local_bytes = (N_local > 0) ? ((size_t)N_local * (size_t)d * sizeof(double)) : 0;
+    if (d_local_bytes > 0) {
+        const int    local_ranks  = get_local_node_ranks();
+        const size_t avail_ram    = get_available_ram_bytes();
+        const size_t per_rank_ram = avail_ram / (size_t)local_ranks;
+        if (avail_ram > 0 && d_local_bytes > per_rank_ram) {
+            fprintf(stderr, "[Rank %d] D_local (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
+                    rank, d_local_bytes, per_rank_ram);
+            MPI_Abort(MPI_COMM_WORLD, -1);
+        }
+    }
+
     double *D_local = (d_local_bytes > 0) ? (double *)aligned_alloc_64(d_local_bytes) : NULL;
     if (d_local_bytes > 0 && !D_local) {
         fprintf(stderr, "[Rank %d] Failed to allocate D_local (%zu bytes)\n", rank, d_local_bytes);
         MPI_Abort(MPI_COMM_WORLD, -1);
     }
 
+    mem_tracker_log(rank, log_dir, "03a_calc_D_local_alloc");
+
     cpu_timer_init(&timer, "Block Power Iteration", rank == 0);
     block_power_iter_split_nm(
         N_local, M_local, d, n_iter, row_ptr,
-        col_ind, values, D_local, grid.col_id,
-        grid.row_comm, grid.col_comm, seed, rank == 0
+        col_ind, values, log_dir, D_local,
+        grid.col_id, grid.row_comm, grid.col_comm,
+        seed, rank == 0
     );
     *block_power_time = cpu_timer_destroy(&timer);
 
@@ -1073,18 +1187,38 @@ int run_split_nm(
     // 4. Sub-partition [N_start, N_end) across col_id in [0, P_c) for zero-duplication kNN
     MKL_INT sub_start_off = 0, sub_end_off = 0;
     get_contiguous_range(N_local, grid.col_id, grid.P_c, &sub_start_off, &sub_end_off);
-    const MKL_INT N_sub = sub_end_off - sub_start_off;
+    const MKL_INT N_sub      = sub_end_off - sub_start_off;
+    const size_t  k_nb_bytes = (N_sub > 0) ? ((size_t)N_sub * (size_t)num_K_nbs * sizeof(MKL_INT)) : 0;
 
-    MKL_INT *K_nb_sub = (N_sub > 0)
-        ? (MKL_INT *)aligned_alloc_64((size_t)N_sub * (size_t)num_K_nbs * sizeof(MKL_INT))
+    if (k_nb_bytes > 0) {
+        const int    local_ranks  = get_local_node_ranks();
+        const size_t avail_ram    = get_available_ram_bytes();
+        const size_t per_rank_ram = avail_ram / (size_t)local_ranks;
+        if (avail_ram > 0 && k_nb_bytes > per_rank_ram) {
+            fprintf(stderr, "[Rank %d] K_nb_sub (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
+                    rank, k_nb_bytes, per_rank_ram);
+            MPI_Abort(MPI_COMM_WORLD, -1);
+        }
+    }
+
+    MKL_INT *K_nb_sub = (k_nb_bytes > 0)
+        ? (MKL_INT *)aligned_alloc_64(k_nb_bytes)
         : NULL;
+    if (k_nb_bytes > 0 && !K_nb_sub) {
+        fprintf(stderr, "[Rank %d] Failed to allocate K_nb_sub (%zu bytes)\n", rank, k_nb_bytes);
+        MPI_Abort(MPI_COMM_WORLD, -1);
+    }
+
+    mem_tracker_log(rank, log_dir, "04c_alloc_K_nb_sub");
 
     cpu_timer_init(&timer, "KNN", rank == 0);
     knn_extract_split_nm(
         N, N_start, N_end, sub_start_off, sub_end_off,
-        d, num_K_nbs, D_local, K_nb_sub, &grid
+        d, num_K_nbs, log_dir, D_local, K_nb_sub, &grid
     );
     *knn_time = cpu_timer_destroy(&timer);
+
+    mem_tracker_log(rank, log_dir, "07_after_knn_split_nm");
 
     if (rank == 0) {
         printf("2D Distance matrix computation completed in: %.4f seconds\n\n", *knn_time);
@@ -1102,7 +1236,7 @@ int run_split_nm(
 
     // 5. Parallel pwrite of disjoint [N_start + sub_start_off, N_start + sub_end_off) slices
     int save_err = save_dist_mat_bin_split_nm(
-        save_path, N, N_start + sub_start_off, N_sub,
+        save_path, log_dir, N, N_start + sub_start_off, N_sub,
         seed, d, n_iter, num_K_nbs, K_nb_sub,
         rank, save_time, rank == 0
     );
@@ -1121,5 +1255,6 @@ int run_split_nm(
     *M_glob_out = M_global;
     *nnz_out    = global_nnz;
 
+    mem_tracker_finish(rank, log_dir, world_size);
     return save_err;
 }

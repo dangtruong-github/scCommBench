@@ -4,7 +4,7 @@
 typedef int (*RunnerFn)(
     int rank, int world_size, int d, int n_iter, unsigned int seed,
     int num_K_nbs, const char *read_prefix, const char *save_path,
-    double *load_data_time, double *block_power_time,
+    const char *log_dir, double *load_data_time, double *block_power_time,
     double *knn_time, double *save_time, MKL_INT *N_global,
     MKL_INT *M_global, MKL_INT *nnz
 );
@@ -40,6 +40,7 @@ void print_usage(const char *prog_name) {
     printf("  -s, --seed <int>      Random seed (default: 42)\n");
     printf("  -r, --read <str>      Read prefix path (default: \"data/hgdp.qc.pruned\")\n");
     printf("  -o, --save <str>      Save path (default: \"data/hgdp.qc.pruned.bin\")\n");
+    printf("  -l, --log-dir <str>   Log directory path (default: \"logs\")\n");
     printf("  -h, --help            Display this help menu\n");
 }
 
@@ -61,6 +62,7 @@ int main(int argc, char *argv[]) {
     unsigned int seed = 42;
     const char *read_prefix = "data/hgdp.qc.pruned";
     const char *save_path = "data/hgdp.qc.pruned.bin";
+    const char *log_dir = "logs";
 
     // Parse command line arguments
     for (int i = 1; i < argc; i++) {
@@ -78,6 +80,8 @@ int main(int argc, char *argv[]) {
             read_prefix = argv[++i];
         } else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--save") == 0) && i + 1 < argc) {
             save_path = argv[++i];
+        } else if ((strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--log-dir") == 0) && i + 1 < argc) {
+            log_dir = argv[++i];
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             if (rank == 0) print_usage(argv[0]);
             MPI_Win_free(&win);
@@ -122,7 +126,8 @@ int main(int argc, char *argv[]) {
         printf("  num_K_nbs   : %d\n", num_K_nbs);
         printf("  seed        : %u\n", seed);
         printf("  read_prefix : %s\n", read_prefix);
-        printf("  save_path   : %s\n\n", save_path);
+        printf("  save_path   : %s\n", save_path);
+        printf("  log_dir     : %s\n\n", log_dir);
         printf("Running %s...\n", selected->label);
     }
 
@@ -134,9 +139,8 @@ int main(int argc, char *argv[]) {
     int run_status = selected->fn(
         rank, world_size, d, n_iter, seed,
         num_K_nbs, read_prefix, save_path,
-        &load_data_time, &block_power_time,
-        &knn_time, &save_time, &N_global,
-        &M_global, &nnz
+        log_dir, &load_data_time, &block_power_time,
+        &knn_time, &save_time, &N_global, &M_global, &nnz
     );
 
     if (run_status) {

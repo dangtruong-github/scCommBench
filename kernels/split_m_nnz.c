@@ -17,6 +17,22 @@
 #define NNZ_SAMPLE_TARGET 4096
 
 /**
+ * Queries the number of MPI ranks sharing the local physical node.
+ */
+static int get_local_node_ranks(void) {
+    int world_rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
+
+    MPI_Comm node_comm;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, world_rank, MPI_INFO_NULL, &node_comm);
+    int local_ranks = 1;
+    MPI_Comm_size(node_comm, &local_ranks);
+    MPI_Comm_free(&node_comm);
+
+    return (local_ranks > 0) ? local_ranks : 1;
+}
+
+/**
  * Counts non-zero genotypes (0b10 -> 1.0, 0b11 -> 2.0) in a single PLINK .bed
  * SNP record of length bytes_per_snp using 64-bit word popcounts.
  */
@@ -211,12 +227,13 @@ static int compute_nnz_balanced_splits(
  * via page-aligned mmap into local CSR arrays (N x M_local).
  */
 int load_plink_split_m_nnz(
-    const char *prefix, const int rank,
-    const int world_size, double *load_time,
-    MKL_INT *out_N, MKL_INT *out_M_local,
-    MKL_INT *out_M_glob, MKL_INT *out_nnz,
-    MKL_INT **out_row_ptr, MKL_INT **out_col_ind,
-    double **out_values, bool print_time
+    const char *prefix, const char *log_dir,
+    const int rank, const int world_size,
+    double *load_time, MKL_INT *out_N,
+    MKL_INT *out_M_local, MKL_INT *out_M_glob,
+    MKL_INT *out_nnz, MKL_INT **out_row_ptr,
+    MKL_INT **out_col_ind, double **out_values,
+    bool print_time
 ) {
     CPUTimer timer;
     cpu_timer_init(&timer, "Load data time (mmap nnz-balanced)", print_time);
@@ -313,6 +330,18 @@ int load_plink_split_m_nnz(
     const unsigned char *raw_buf = (const unsigned char *)mapped + page_delta;
 
     // --- STEP 5: Build Local CSR Matrix Directly from Mapped Pages ---
+    const int    local_ranks      = get_local_node_ranks();
+    const size_t avail_ram        = get_available_ram_bytes();
+    const size_t per_rank_ram     = avail_ram / (size_t)local_ranks;
+    const size_t row_counts_bytes = (size_t)N * sizeof(MKL_INT);
+
+    if (avail_ram > 0 && row_counts_bytes > per_rank_ram) {
+        fprintf(stderr, "[Rank %d] row_counts (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
+                rank, row_counts_bytes, per_rank_ram);
+        munmap(mapped, map_len);
+        return -4;
+    }
+
     MKL_INT *row_counts = (MKL_INT *)calloc((size_t)N, sizeof(MKL_INT));
     if (!row_counts) {
         munmap(mapped, map_len);
@@ -353,9 +382,26 @@ int load_plink_split_m_nnz(
         }
     }
 
+    // Check per-rank node RAM budget before allocating CSR arrays + scratch cursor
+    const size_t nnz_alloc_elems = (total_nnz > 0) ? (size_t)total_nnz : 1;
+    const size_t csr_alloc_bytes =
+        ((size_t)N + 1) * sizeof(MKL_INT) +
+        nnz_alloc_elems * (sizeof(MKL_INT) + sizeof(double)) +
+        (size_t)N * sizeof(MKL_INT);
+
+    const size_t cur_avail_ram    = get_available_ram_bytes();
+    const size_t cur_per_rank_ram = cur_avail_ram / (size_t)local_ranks;
+    if (cur_avail_ram > 0 && csr_alloc_bytes > cur_per_rank_ram) {
+        fprintf(stderr, "[Rank %d] Local CSR allocation (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
+                rank, csr_alloc_bytes, cur_per_rank_ram);
+        free(row_counts);
+        munmap(mapped, map_len);
+        return -4;
+    }
+
     MKL_INT *row_ptr  = (MKL_INT *)malloc(((size_t)N + 1) * sizeof(MKL_INT));
-    MKL_INT *col_ind  = (MKL_INT *)malloc((total_nnz > 0 ? (size_t)total_nnz : 1) * sizeof(MKL_INT));
-    double  *values   = (double *)malloc((total_nnz > 0 ? (size_t)total_nnz : 1) * sizeof(double));
+    MKL_INT *col_ind  = (MKL_INT *)malloc(nnz_alloc_elems * sizeof(MKL_INT));
+    double  *values   = (double *)malloc(nnz_alloc_elems * sizeof(double));
     MKL_INT *curr_pos = (MKL_INT *)malloc((size_t)N * sizeof(MKL_INT));
 
     if (!row_ptr || !col_ind || !values || !curr_pos) {
@@ -429,6 +475,7 @@ int load_plink_split_m_nnz(
         }
     }
 
+    mem_tracker_log(rank, log_dir, "02_load_plink_before_munmap");
     munmap(mapped, map_len);
     free(curr_pos);
 
@@ -448,27 +495,32 @@ int run_split_m_nnz(
     const int rank, const int world_size, const int d,
     const int n_iter, const unsigned int seed,
     const MKL_INT num_K_nbs, const char *read_prefix,
-    const char *save_path, double *load_data_time,
-    double *block_power_time, double *knn_time,
-    double *save_time, MKL_INT *N_glob_out,
-    MKL_INT *M_glob_out, MKL_INT *nnz_out
+    const char *save_path, const char *log_dir,
+    double *load_data_time, double *block_power_time,
+    double *knn_time, double *save_time,
+    MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
 ) {
+    mem_tracker_log(rank, log_dir, "01_start");
+
     MKL_INT  N = 0, M_global = 0, M_local = 0, local_nnz = 0;
     MKL_INT *row_ptr = NULL;
     MKL_INT *col_ind = NULL;
     double  *values  = NULL;
 
     int err_data = load_plink_split_m_nnz(
-        read_prefix, rank, world_size,
+        read_prefix, log_dir, rank, world_size,
         load_data_time, &N, &M_local,
         &M_global, &local_nnz, &row_ptr,
         &col_ind, &values, rank == 0
     );
 
+    mem_tracker_log(rank, log_dir, "03_after_load_plink");
+
     if (err_data) {
         if (row_ptr) free(row_ptr);
         if (col_ind) free(col_ind);
         if (values)  free(values);
+        mem_tracker_finish(rank, log_dir, world_size);
         return err_data;
     }
 
@@ -479,7 +531,7 @@ int run_split_m_nnz(
     MPI_Allreduce(&local_nnz, &global_nnz, 1, MPI_MKL_INT, MPI_SUM, MPI_COMM_WORLD);
 
     if (rank == 0) {
-        double mean_nnz = (double)global_nnz / (double)world_size;
+        double mean_nnz  = (double)global_nnz / (double)world_size;
         double imbalance = (mean_nnz > 0.0) ? ((double)max_nnz / mean_nnz) : 1.0;
         printf("NNZ-balanced partition: min_nnz=%lld, max_nnz=%lld, max/mean=%.3f\n",
                (long long)min_nnz, (long long)max_nnz, imbalance);
@@ -487,21 +539,41 @@ int run_split_m_nnz(
 
     MKL_INT N_start = 0, N_end = 0;
     get_start_end(N, rank, world_size, &N_start, &N_end);
-    const MKL_INT N_local = N_end - N_start;
+    const MKL_INT N_local    = (N_end > N_start) ? (N_end - N_start) : 0;
+    const size_t  k_nb_bytes = (size_t)N_local * (size_t)num_K_nbs * sizeof(MKL_INT);
 
-    MKL_INT *K_nb = (N_local > 0)
-        ? (MKL_INT *)aligned_alloc_64((size_t)N_local * (size_t)num_K_nbs * sizeof(MKL_INT))
+    if (k_nb_bytes > 0) {
+        const int    local_ranks  = get_local_node_ranks();
+        const size_t avail_ram    = get_available_ram_bytes();
+        const size_t per_rank_ram = avail_ram / (size_t)local_ranks;
+        if (avail_ram > 0 && k_nb_bytes > per_rank_ram) {
+            fprintf(stderr, "[Rank %d] K_nb (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
+                    rank, k_nb_bytes, per_rank_ram);
+            MPI_Abort(MPI_COMM_WORLD, -1);
+        }
+    }
+
+    MKL_INT *K_nb = (k_nb_bytes > 0)
+        ? (MKL_INT *)aligned_alloc_64(k_nb_bytes)
         : NULL;
+    if (k_nb_bytes > 0 && !K_nb) {
+        fprintf(stderr, "[Rank %d] Failed to allocate K_nb (%zu bytes)\n", rank, k_nb_bytes);
+        MPI_Abort(MPI_COMM_WORLD, -1);
+    }
+
+    mem_tracker_log(rank, log_dir, "03a_alloc_K_nb");
 
     calculate_split_m(
         N, M_local, M_global, rank, world_size,
         d, n_iter, num_K_nbs, row_ptr, col_ind,
-        values, K_nb, block_power_time,
+        values, log_dir, K_nb, block_power_time,
         knn_time, rank == 0, seed
     );
 
+    mem_tracker_log(rank, log_dir, "07_after_calculate_split_m");
+
     int save_err = save_dist_mat_bin_split_m(
-        save_path, N, seed, d, n_iter,
+        save_path, log_dir, N, seed, d, n_iter,
         num_K_nbs, K_nb, rank, world_size,
         save_time, rank == 0
     );
@@ -515,5 +587,6 @@ int run_split_m_nnz(
     *M_glob_out = M_global;
     *nnz_out    = global_nnz;
 
+    mem_tracker_finish(rank, log_dir, world_size);
     return save_err;
 }

@@ -5,6 +5,7 @@
 #include <sys/types.h>
 
 #include "kernels.h"
+#include "split_m_utils.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -12,7 +13,22 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <unistd.h>
+
+/**
+ * Queries the number of MPI ranks sharing the local physical node.
+ */
+static int get_local_node_ranks(void) {
+    int world_rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
+
+    MPI_Comm node_comm;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, world_rank, MPI_INFO_NULL, &node_comm);
+    int local_ranks = 1;
+    MPI_Comm_size(node_comm, &local_ranks);
+    MPI_Comm_free(&node_comm);
+
+    return (local_ranks > 0) ? local_ranks : 1;
+}
 
 /**
  * Globally orthonormalizes column-partitioned V (M_local x d, Row-Major)
@@ -60,8 +76,8 @@ void block_power_iter_split_m(
     const MKL_INT N, const MKL_INT M_local, const int d,
     const int n_iter, const MKL_INT *row_ptr,
     const MKL_INT *col_ind, const double *values,
-    double *U, unsigned int random_state,
-    bool print_time
+    const char *log_dir, double *U,
+    unsigned int random_state, bool print_time
 ) {
     if (N <= 0 || d <= 0) return;
 
@@ -71,14 +87,26 @@ void block_power_iter_split_m(
     // Handle empty column partitions cleanly without breaking MPI collectives
     if (M_local <= 0 || !row_ptr) {
         double *Vt_R = (double *)aligned_alloc_64((size_t)d * (size_t)d * sizeof(double));
+        if (!Vt_R) {
+            fprintf(stderr, "[Rank %d] Failed to allocate Vt_R (%zu bytes)\n",
+                    rank, (size_t)d * (size_t)d * sizeof(double));
+            MPI_Abort(MPI_COMM_WORLD, -1);
+        }
+
         orthonormalize_distributed_v(0, d, NULL, Vt_R);
+        mem_tracker_log(rank, log_dir, "03b_power_init_V");
+
         for (int iter = 0; iter < n_iter; ++iter) {
             memset(U, 0, (size_t)N * (size_t)d * sizeof(double));
             MPI_Allreduce(MPI_IN_PLACE, U, N * d, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
             orthonormalize_distributed_v(0, d, NULL, Vt_R);
+            mem_tracker_log_iter(rank, log_dir, "04_power_iter", iter);
         }
+
         memset(U, 0, (size_t)N * (size_t)d * sizeof(double));
         MPI_Allreduce(MPI_IN_PLACE, U, N * d, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+
+        mem_tracker_log(rank, log_dir, "04b_power_before_free");
         mkl_free(Vt_R);
         return;
     }
@@ -99,10 +127,12 @@ void block_power_iter_split_m(
     }
 #endif
 
-    // Switch to row-tiled zero-copy CSR streaming if mmap CSR exceeds 50% of free RAM
-    const size_t avail_ram   = get_available_ram_bytes();
-    const bool   out_of_core = (csr_bytes > avail_ram / 2);
-    const MKL_INT row_tile   = out_of_core ? ((N < 32768) ? N : 32768) : N;
+    // Switch to row-tiled zero-copy CSR streaming if local mmap CSR exceeds per-rank RAM budget
+    const int     local_ranks = get_local_node_ranks();
+    const size_t  avail_ram   = get_available_ram_bytes();
+    const size_t  ram_budget  = (avail_ram / (size_t)local_ranks) / 2;
+    const bool    out_of_core = (avail_ram > 0) && (csr_bytes > ram_budget);
+    const MKL_INT row_tile    = out_of_core ? ((N < 32768) ? N : 32768) : N;
 
     struct matrix_descr descr;
     memset(&descr, 0, sizeof(descr));
@@ -128,9 +158,19 @@ void block_power_iter_split_m(
         );
     }
 
+    // Check per-rank node RAM budget before allocating V (M_local x d) and Vt_R (d x d)
+    const size_t v_elems      = (size_t)M_local * (size_t)d;
+    const size_t v_total_bytes = (v_elems + (size_t)d * (size_t)d) * sizeof(double);
+    const size_t cur_avail_ram = get_available_ram_bytes();
+    const size_t per_rank_ram  = cur_avail_ram / (size_t)local_ranks;
+    if (cur_avail_ram > 0 && v_total_bytes > per_rank_ram) {
+        fprintf(stderr, "[Rank %d] V + Vt_R (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
+                rank, v_total_bytes, per_rank_ram);
+        MPI_Abort(MPI_COMM_WORLD, -1);
+    }
+
     // Allocate V (M_local x d) on 64-byte aligned heap
-    const size_t v_elems = (size_t)M_local * (size_t)d;
-    double *V = (double *)aligned_alloc_64(v_elems * sizeof(double));
+    double *V    = (double *)aligned_alloc_64(v_elems * sizeof(double));
     double *Vt_R = (double *)aligned_alloc_64((size_t)d * (size_t)d * sizeof(double));
     if (!V || !Vt_R) {
         fprintf(stderr, "[Rank %d] Failed to allocate V (%zu bytes)\n", rank, v_elems * sizeof(double));
@@ -149,6 +189,7 @@ void block_power_iter_split_m(
 
     // Initial global orthonormalization of V via distributed Cholesky QR (no M_local x d LAPACK QR)
     orthonormalize_distributed_v(M_local, d, V, Vt_R);
+    mem_tracker_log(rank, log_dir, "03b_power_init_V");
 
     // Helper macro/loop for zero-copy forward/backward SpMM over mmap-backed CSR
     for (int iter = 0; iter < n_iter; ++iter) {
@@ -159,13 +200,13 @@ void block_power_iter_split_m(
                             SPARSE_LAYOUT_ROW_MAJOR, V, d, d, 0.0, U, d);
         } else {
             for (MKL_INT r0 = 0; r0 < N; r0 += row_tile) {
-                MKL_INT r1 = (r0 + row_tile < N) ? (r0 + row_tile) : N;
+                MKL_INT r1     = (r0 + row_tile < N) ? (r0 + row_tile) : N;
                 MKL_INT b_rows = r1 - r0;
 
 #ifdef POSIX_MADV_WILLNEED
                 // Prefetch next row-tile's mmap pages asynchronously
                 if (r1 < N) {
-                    MKL_INT r2 = (r1 + row_tile < N) ? (r1 + row_tile) : N;
+                    MKL_INT r2         = (r1 + row_tile < N) ? (r1 + row_tile) : N;
                     int64_t next_start = (int64_t)row_ptr[r1];
                     int64_t next_nnz   = (int64_t)row_ptr[r2] - next_start;
                     if (next_nnz > 0) {
@@ -214,12 +255,12 @@ void block_power_iter_split_m(
                             SPARSE_LAYOUT_ROW_MAJOR, U, d, d, 0.0, V, d);
         } else {
             for (MKL_INT r0 = 0; r0 < N; r0 += row_tile) {
-                MKL_INT r1 = (r0 + row_tile < N) ? (r0 + row_tile) : N;
+                MKL_INT r1     = (r0 + row_tile < N) ? (r0 + row_tile) : N;
                 MKL_INT b_rows = r1 - r0;
 
 #ifdef POSIX_MADV_WILLNEED
                 if (r1 < N) {
-                    MKL_INT r2 = (r1 + row_tile < N) ? (r1 + row_tile) : N;
+                    MKL_INT r2         = (r1 + row_tile < N) ? (r1 + row_tile) : N;
                     int64_t next_start = (int64_t)row_ptr[r1];
                     int64_t next_nnz   = (int64_t)row_ptr[r2] - next_start;
                     if (next_nnz > 0) {
@@ -261,6 +302,8 @@ void block_power_iter_split_m(
         cpu_timer_init(&timer, "Step 3 & 4: Distributed Cholesky QR", print_time);
         orthonormalize_distributed_v(M_local, d, V, Vt_R);
         cpu_timer_destroy(&timer);
+
+        mem_tracker_log_iter(rank, log_dir, "04_power_iter", iter);
     }
 
     // Step 5a: Final Rayleigh-Ritz projection U = X @ V
@@ -270,7 +313,7 @@ void block_power_iter_split_m(
                         SPARSE_LAYOUT_ROW_MAJOR, V, d, d, 0.0, U, d);
     } else {
         for (MKL_INT r0 = 0; r0 < N; r0 += row_tile) {
-            MKL_INT r1 = (r0 + row_tile < N) ? (r0 + row_tile) : N;
+            MKL_INT r1     = (r0 + row_tile < N) ? (r0 + row_tile) : N;
             MKL_INT b_rows = r1 - r0;
 
             sparse_matrix_t tile_X;
@@ -310,6 +353,7 @@ void block_power_iter_split_m(
     }
 #endif
 
+    mem_tracker_log(rank, log_dir, "04b_power_before_free");
     mkl_free(V);
     mkl_free(Vt_R);
 }
@@ -323,21 +367,31 @@ void block_power_iter_split_m(
 void knn_extract_split_m(
     const MKL_INT N, const MKL_INT N_start,
     const MKL_INT N_end, const int d,
-    const MKL_INT num_K_nbs,
+    const MKL_INT num_K_nbs, const char *log_dir,
     const double *U, MKL_INT *K_nbs
 ) {
-    MKL_INT N_local = N_end - N_start;
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+
+    const MKL_INT N_local = (N_end > N_start) ? (N_end - N_start) : 0;
     if (N_local <= 0 || N <= 0 || num_K_nbs <= 0 || N_start < 0 || N_end > N) return;
 
-    MKL_INT actual_k = (num_K_nbs < N) ? num_K_nbs : N;
+    const MKL_INT actual_k = (num_K_nbs < N) ? num_K_nbs : N;
 
     // Advise sequential write pattern in case K_nbs is file-backed mmap
+    if (K_nbs) {
 #ifdef POSIX_MADV_SEQUENTIAL
-    advise_mmap_range(K_nbs, (size_t)N_local * (size_t)num_K_nbs * sizeof(MKL_INT), POSIX_MADV_SEQUENTIAL);
+        advise_mmap_range(K_nbs, (size_t)N_local * (size_t)num_K_nbs * sizeof(MKL_INT), POSIX_MADV_SEQUENTIAL);
 #endif
+    }
 
     // 1. Compute squared row norms across all global rows
     double *sq_norms = (double *)aligned_alloc_64((size_t)N * sizeof(double));
+    if (!sq_norms) {
+        fprintf(stderr, "[Rank %d] Failed to allocate kNN sq_norms (%zu bytes)\n",
+                rank, (size_t)N * sizeof(double));
+        MPI_Abort(MPI_COMM_WORLD, -1);
+    }
 
     #pragma omp parallel for schedule(static)
     for (MKL_INT g = 0; g < N; ++g) {
@@ -351,23 +405,23 @@ void knn_extract_split_m(
     }
 
     // 2. Dynamically bound TILE_SIZE by free node RAM divided by local MPI ranks
-    int world_rank = 0;
-    MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
-    MPI_Comm node_comm;
-    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, world_rank, MPI_INFO_NULL, &node_comm);
-    int local_ranks = 1;
-    MPI_Comm_size(node_comm, &local_ranks);
-    MPI_Comm_free(&node_comm);
-
-    size_t avail_ram   = get_available_ram_bytes();
-    size_t per_rank_budget = (avail_ram / (size_t)(local_ranks > 0 ? local_ranks : 1)) / 4; // <= 25% free RAM
-    size_t row_bytes   = (size_t)N * sizeof(double);
-    MKL_INT max_tile   = (MKL_INT)(per_rank_budget / (row_bytes > 0 ? row_bytes : 1));
-    if (max_tile < 1) max_tile = 1;
+    const int     local_ranks     = get_local_node_ranks();
+    const size_t  avail_ram       = get_available_ram_bytes();
+    const size_t  per_rank_budget = (avail_ram / (size_t)local_ranks) / 4; // <= 25% free RAM
+    const size_t  row_bytes       = (size_t)N * sizeof(double);
+    MKL_INT       max_tile        = (MKL_INT)(per_rank_budget / (row_bytes > 0 ? row_bytes : 1));
+    if (max_tile < 1)   max_tile = 1;
     if (max_tile > 256) max_tile = 256;
 
     const MKL_INT TILE_SIZE = (N_local < max_tile) ? N_local : max_tile;
     double *Dist_block = (double *)aligned_alloc_64((size_t)TILE_SIZE * (size_t)N * sizeof(double));
+    if (!Dist_block) {
+        fprintf(stderr, "[Rank %d] Failed to allocate kNN Dist_block (%zu bytes)\n",
+                rank, (size_t)TILE_SIZE * (size_t)N * sizeof(double));
+        MPI_Abort(MPI_COMM_WORLD, -1);
+    }
+
+    mem_tracker_log(rank, log_dir, "05_knn_buffers_allocated");
 
     for (MKL_INT local_block_start = 0; local_block_start < N_local; local_block_start += TILE_SIZE) {
         MKL_INT B_curr = (TILE_SIZE < N_local - local_block_start) ? TILE_SIZE : (N_local - local_block_start);
@@ -385,6 +439,11 @@ void knn_extract_split_m(
         #pragma omp parallel
         {
             DistPair *heap = (DistPair *)malloc((size_t)actual_k * sizeof(DistPair));
+            if (!heap) {
+                fprintf(stderr, "[Rank %d] Failed to allocate thread-local kNN heap (%zu bytes)\n",
+                        rank, (size_t)actual_k * sizeof(DistPair));
+                MPI_Abort(MPI_COMM_WORLD, -1);
+            }
 
             #pragma omp for schedule(dynamic)
             for (MKL_INT r = 0; r < B_curr; ++r) {
@@ -403,12 +462,12 @@ void knn_extract_split_m(
 
                     if (heap_size < actual_k) {
                         heap[heap_size].dist_sq = d_sq;
-                        heap[heap_size].index = j;
+                        heap[heap_size].index   = j;
                         heapify_up(heap, heap_size);
                         heap_size++;
                     } else if (d_sq < heap[0].dist_sq) {
                         heap[0].dist_sq = d_sq;
-                        heap[0].index = j;
+                        heap[0].index   = j;
                         heapify_down(heap, actual_k, 0);
                     }
                 }
@@ -416,7 +475,7 @@ void knn_extract_split_m(
                 MKL_INT current_heap_size = actual_k;
                 for (MKL_INT k = actual_k - 1; k >= 0; --k) {
                     out_row[k] = heap[0].index;
-                    heap[0] = heap[current_heap_size - 1];
+                    heap[0]    = heap[current_heap_size - 1];
                     current_heap_size--;
                     if (current_heap_size > 0) {
                         heapify_down(heap, current_heap_size, 0);
@@ -432,18 +491,23 @@ void knn_extract_split_m(
         }
 
         // Flush/release completed output rows if K_nbs is mmap-backed
+        if (K_nbs) {
 #ifdef POSIX_MADV_DONTNEED
-        advise_mmap_range(
-            K_nbs + (size_t)local_block_start * (size_t)num_K_nbs,
-            (size_t)B_curr * (size_t)num_K_nbs * sizeof(MKL_INT),
-            POSIX_MADV_DONTNEED
-        );
+            advise_mmap_range(
+                K_nbs + (size_t)local_block_start * (size_t)num_K_nbs,
+                (size_t)B_curr * (size_t)num_K_nbs * sizeof(MKL_INT),
+                POSIX_MADV_DONTNEED
+            );
 #endif
+        }
     }
+
+    mem_tracker_log(rank, log_dir, "06_knn_before_free");
 
     mkl_free(Dist_block);
     mkl_free(sq_norms);
 }
+
 
 void calculate_split_m(
     const MKL_INT N, const MKL_INT M_local,
@@ -451,20 +515,35 @@ void calculate_split_m(
     const int world_size, const int d, const int n_iter,
     const MKL_INT num_K_nbs, const MKL_INT *row_ptr,
     const MKL_INT *col_ind, const double *values,
-    MKL_INT *K_nb, double *block_power_time, double *knn_time,
+    const char *log_dir, MKL_INT *K_nb,
+    double *block_power_time, double *knn_time,
     bool print_result, const unsigned int seed
 ) {
     CPUTimer timer;
 
     printf("Running rank=%d/%d with M_local=%lld/%lld\n", rank, world_size, (long long)M_local, (long long)M_global);
 
-    // Allocate output matrix D_final (N x d) on 64-byte aligned heap
+    // Check per-rank node RAM budget before allocating replicated D_final (N x d)
     const size_t d_final_bytes = (size_t)N * (size_t)d * sizeof(double);
+    if (d_final_bytes > 0) {
+        const int    local_ranks  = get_local_node_ranks();
+        const size_t avail_ram    = get_available_ram_bytes();
+        const size_t per_rank_ram = avail_ram / (size_t)local_ranks;
+        if (avail_ram > 0 && d_final_bytes > per_rank_ram) {
+            fprintf(stderr, "[Rank %d] D_final (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
+                    rank, d_final_bytes, per_rank_ram);
+            MPI_Abort(MPI_COMM_WORLD, -1);
+        }
+    }
+
+    // Allocate output matrix D_final (N x d) on 64-byte aligned heap
     double *D_final = (d_final_bytes > 0) ? (double *)aligned_alloc_64(d_final_bytes) : NULL;
     if (d_final_bytes > 0 && !D_final) {
         fprintf(stderr, "[Rank %d] Failed to allocate D_final (%zu bytes)\n", rank, d_final_bytes);
         MPI_Abort(MPI_COMM_WORLD, -1);
     }
+
+    mem_tracker_log(rank, log_dir, "03a_calc_D_final_alloc");
 
     // 2. Execute Block Power Iteration
     printf("=== Running Block Power Iteration (%d iterations, d=%d) of rank=%d ===\n", n_iter, d, rank);
@@ -472,7 +551,8 @@ void calculate_split_m(
     cpu_timer_init(&timer, "Block Power Iteration", print_result);
     block_power_iter_split_m(
         N, M_local, d, n_iter, row_ptr,
-        col_ind, values, D_final, seed, print_result
+        col_ind, values, log_dir, D_final,
+        seed, print_result
     );
     *block_power_time = cpu_timer_destroy(&timer);
 
@@ -482,9 +562,9 @@ void calculate_split_m(
     printf("=== Computing Pairwise Distance Matrix (%lld x %lld) of rank=%d ===\n", (long long)N, (long long)N, rank);
 
     cpu_timer_init(&timer, "KNN", print_result);
-    MKL_INT N_start, N_end;
+    MKL_INT N_start = 0, N_end = 0;
     get_start_end(N, rank, world_size, &N_start, &N_end);
-    knn_extract_split_m(N, N_start, N_end, d, num_K_nbs, D_final, K_nb);
+    knn_extract_split_m(N, N_start, N_end, d, num_K_nbs, log_dir, D_final, K_nb);
     *knn_time = cpu_timer_destroy(&timer);
 
     printf("Distance matrix computation of rank %d completed in: %.4f seconds\n\n", rank, *knn_time);
@@ -500,26 +580,26 @@ void calculate_split_m(
         }
     }
 
-    mkl_free(D_final);
+    if (D_final) mkl_free(D_final);
 }
 
 int save_dist_mat_bin_split_m(
-    const char *file_path, const MKL_INT N,
-    const unsigned int seed, const int d,
-    const int n_iter, const MKL_INT num_K_nbs,
-    const MKL_INT *K_nb, const int rank,
-    const int world_size, double *save_time,
-    bool print_time
+    const char *file_path, const char *log_dir,
+    const MKL_INT N, const unsigned int seed,
+    const int d, const int n_iter,
+    const MKL_INT num_K_nbs, const MKL_INT *K_nb,
+    const int rank, const int world_size,
+    double *save_time, bool print_time
 ) {
     CPUTimer timer;
     cpu_timer_init(&timer, "Save KNN indices", print_time);
 
-    MKL_INT N_start, N_end;
+    MKL_INT N_start = 0, N_end = 0;
     get_start_end(N, rank, world_size, &N_start, &N_end);
-    MKL_INT N_local = N_end - N_start;
-    
+    const MKL_INT N_local = (N_end > N_start) ? (N_end - N_start) : 0;
+
     // Header format: N (int32_t), seed (uint32_t), d (int32_t), n_iter (int32_t), num_K_nbs (int32_t)
-    size_t header_size = 5 * sizeof(int32_t); // 20 bytes
+    const size_t header_size = 5 * sizeof(int32_t); // 20 bytes
 
     // 1. Rank 0 creates/truncates file and writes 32-bit binary header
     if (rank == 0) {
@@ -529,18 +609,18 @@ int save_dist_mat_bin_split_m(
             return 1;
         }
 
-        int32_t N_32          = (int32_t)N;
+        int32_t  N_32         = (int32_t)N;
         uint32_t seed_32      = (uint32_t)seed;
-        int32_t d_32          = (int32_t)d;
-        int32_t n_iter_32     = (int32_t)n_iter;
-        int32_t num_K_nbs_32  = (int32_t)num_K_nbs;
+        int32_t  d_32         = (int32_t)d;
+        int32_t  n_iter_32    = (int32_t)n_iter;
+        int32_t  num_K_nbs_32 = (int32_t)num_K_nbs;
 
         char header_buf[32];
         char *ptr = header_buf;
-        memcpy(ptr, &N_32,         sizeof(int32_t));   ptr += sizeof(int32_t);
-        memcpy(ptr, &seed_32,      sizeof(uint32_t));  ptr += sizeof(uint32_t);
-        memcpy(ptr, &d_32,         sizeof(int32_t));   ptr += sizeof(int32_t);
-        memcpy(ptr, &n_iter_32,    sizeof(int32_t));   ptr += sizeof(int32_t);
+        memcpy(ptr, &N_32,         sizeof(int32_t));  ptr += sizeof(int32_t);
+        memcpy(ptr, &seed_32,      sizeof(uint32_t)); ptr += sizeof(uint32_t);
+        memcpy(ptr, &d_32,         sizeof(int32_t));  ptr += sizeof(int32_t);
+        memcpy(ptr, &n_iter_32,    sizeof(int32_t));  ptr += sizeof(int32_t);
         memcpy(ptr, &num_K_nbs_32, sizeof(int32_t));
 
         if (write(fd, header_buf, header_size) != (ssize_t)header_size) {
@@ -554,58 +634,66 @@ int save_dist_mat_bin_split_m(
     // Wait until Rank 0 finishes creating the file and writing the header
     MPI_Barrier(MPI_COMM_WORLD);
 
-    // 2. Convert local MKL_INT indices to int32_t buffer for binary output
-    size_t total_elements = (size_t)N_local * num_K_nbs;
-    int32_t *K_nb_32 = (int32_t *)malloc(total_elements * sizeof(int32_t));
-    if (!K_nb_32 && total_elements > 0) {
-        fprintf(stderr, "Rank %d failed to allocate int32_t conversion buffer\n", rank);
-        return 1;
-    }
+    // 2. Convert local MKL_INT indices to int32_t buffer and pwrite at N_start offset
+    const size_t total_elements = (size_t)N_local * (size_t)num_K_nbs;
+    if (total_elements > 0) {
+        const size_t total_bytes  = total_elements * sizeof(int32_t);
+        const int    local_ranks  = get_local_node_ranks();
+        const size_t avail_ram    = get_available_ram_bytes();
+        const size_t per_rank_ram = avail_ram / (size_t)local_ranks;
+        if (avail_ram > 0 && total_bytes > per_rank_ram) {
+            fprintf(stderr, "[Rank %d] int32_t output buffer (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
+                    rank, total_bytes, per_rank_ram);
+            return 1;
+        }
 
-    #pragma omp parallel for schedule(static)
-    for (size_t i = 0; i < total_elements; ++i) {
-        K_nb_32[i] = (int32_t)K_nb[i];
-    }
+        int32_t *K_nb_32 = (int32_t *)malloc(total_bytes);
+        if (!K_nb_32) {
+            fprintf(stderr, "Rank %d failed to allocate int32_t conversion buffer\n", rank);
+            return 1;
+        }
 
-    // 3. Open file for parallel writing on all ranks
-    int fd = open(file_path, O_WRONLY);
-    if (fd < 0) {
-        fprintf(stderr, "Rank %d failed opening file for pwrite\n", rank);
-        free(K_nb_32);
-        return 1;
-    }
+        #pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < total_elements; ++i) {
+            K_nb_32[i] = (int32_t)K_nb[i];
+        }
 
-    // 4. Compute target file offset and perform offset-based write
-    off_t target_offset = (off_t)header_size + ((off_t)N_start * num_K_nbs * sizeof(int32_t));
-    size_t total_bytes  = total_elements * sizeof(int32_t);
-
-    size_t bytes_written = 0;
-    const char *byte_ptr = (const char *)K_nb_32;
-
-    while (bytes_written < total_bytes) {
-        ssize_t ret = pwrite(
-            fd, byte_ptr + bytes_written,
-            total_bytes - bytes_written,
-            target_offset + (off_t)bytes_written
-        );
-
-        if (ret <= 0) {
-            fprintf(stderr, "Rank %d error writing payload at offset %ld\n", rank, target_offset);
-            close(fd);
+        int fd = open(file_path, O_WRONLY);
+        if (fd < 0) {
+            fprintf(stderr, "Rank %d failed opening file for pwrite\n", rank);
             free(K_nb_32);
             return 1;
         }
-        bytes_written += ret;
-    }
 
-    close(fd);
-    free(K_nb_32);
+        off_t       target_offset = (off_t)header_size + ((off_t)N_start * (off_t)num_K_nbs * (off_t)sizeof(int32_t));
+        size_t      bytes_written = 0;
+        const char *byte_ptr      = (const char *)K_nb_32;
+
+        while (bytes_written < total_bytes) {
+            ssize_t ret = pwrite(
+                fd, byte_ptr + bytes_written,
+                total_bytes - bytes_written,
+                target_offset + (off_t)bytes_written
+            );
+
+            if (ret <= 0) {
+                fprintf(stderr, "Rank %d error writing payload at offset %lld\n", rank, (long long)target_offset);
+                close(fd);
+                free(K_nb_32);
+                return 1;
+            }
+            bytes_written += (size_t)ret;
+        }
+
+        close(fd);
+        mem_tracker_log(rank, log_dir, "08_save_bin_with_int32_buf");
+        free(K_nb_32);
+    }
 
     if (rank == 0) {
         printf("Successfully saved distributed K-nearest neighbor indices (int32_t) to %s\n", file_path);
     }
 
     *save_time = cpu_timer_destroy(&timer);
-
     return 0;
 }

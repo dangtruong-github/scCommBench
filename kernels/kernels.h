@@ -24,55 +24,55 @@ int run_naive_seq(
     const int rank, const int world_size, const int d,
     const int n_iter, const unsigned int seed,
     const MKL_INT num_K_nbs, const char *read_prefix,
-    const char *save_path, double *load_data_time,
-    double *block_power_time, double *knn_time,
-    double *save_time, MKL_INT *N_glob_out,
-    MKL_INT *M_glob_out, MKL_INT *nnz_out
+    const char *save_path, const char *log_dir,
+    double *load_data_time, double *block_power_time,
+    double *knn_time, double *save_time,
+    MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
 );
 int run_split_m(
     const int rank, const int world_size, const int d,
     const int n_iter, const unsigned int seed,
     const MKL_INT num_K_nbs, const char *read_prefix,
-    const char *save_path, double *load_data_time,
-    double *block_power_time, double *knn_time,
-    double *save_time, MKL_INT *N_glob_out,
-    MKL_INT *M_glob_out, MKL_INT *nnz_out
+    const char *save_path, const char *log_dir,
+    double *load_data_time, double *block_power_time,
+    double *knn_time, double *save_time,
+    MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
 );
 int run_split_n(
     const int rank, const int world_size, const int d,
     const int n_iter, const unsigned int seed,
     const MKL_INT num_K_nbs, const char *read_prefix,
-    const char *save_path, double *load_data_time,
-    double *block_power_time, double *knn_time,
-    double *save_time, MKL_INT *N_glob_out,
-    MKL_INT *M_glob_out, MKL_INT *nnz_out
+    const char *save_path, const char *log_dir,
+    double *load_data_time, double *block_power_time,
+    double *knn_time, double *save_time,
+    MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
 );
 int run_split_nm(
     const int rank, const int world_size, const int d,
     const int n_iter, const unsigned int seed,
     const MKL_INT num_K_nbs, const char *read_prefix,
-    const char *save_path, double *load_data_time,
-    double *block_power_time, double *knn_time,
-    double *save_time, MKL_INT *N_glob_out,
-    MKL_INT *M_glob_out, MKL_INT *nnz_out
+    const char *save_path, const char *log_dir,
+    double *load_data_time, double *block_power_time,
+    double *knn_time, double *save_time,
+    MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
 );
 int run_split_m_nnz(
     const int rank, const int world_size, const int d,
     const int n_iter, const unsigned int seed,
     const MKL_INT num_K_nbs, const char *read_prefix,
-    const char *save_path, double *load_data_time,
-    double *block_power_time, double *knn_time,
-    double *save_time, MKL_INT *N_glob_out,
-    MKL_INT *M_glob_out, MKL_INT *nnz_out
+    const char *save_path, const char *log_dir,
+    double *load_data_time, double *block_power_time,
+    double *knn_time, double *save_time,
+    MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
 );
 int run_split_m_bc(
     const int rank, const int world_size, const int d,
     const int n_iter, const unsigned int seed,
     const MKL_INT num_K_nbs, const char *read_prefix,
-    const char *save_path, double *load_data_time,
-    double *block_power_time, double *knn_time,
-    double *save_time, MKL_INT *N_glob_out,
-    MKL_INT *M_glob_out, MKL_INT *nnz_out
+    const char *save_path, const char *log_dir,
+    double *load_data_time, double *block_power_time,
+    double *knn_time, double *save_time,
+    MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
 );
 
 // Standard binary max-heap sift-down
@@ -166,3 +166,8 @@ static inline size_t get_available_ram_bytes(void) {
     }
     return 4ULL * 1024 * 1024 * 1024; // Conservative 4 GB fallback
 }
+
+void read_proc_mem_kb(long *rss_kb, long *hwm_kb);
+void mem_tracker_log(int rank, const char *folder, const char *stage);
+void mem_tracker_log_iter(int rank, const char *folder, const char *prefix, int iter);
+void mem_tracker_finish(int rank, const char *folder, int world_size);
