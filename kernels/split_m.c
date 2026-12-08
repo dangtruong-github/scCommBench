@@ -851,7 +851,7 @@ int run_split_m(
     double *save_time, MKL_INT *N_glob_out,
     MKL_INT *M_glob_out, MKL_INT *nnz_out
 ) {
-    MKL_INT N, M_global, M_local, nnz;
+    MKL_INT N, M_global, M_local, local_nnz;
     MKL_INT *row_ptr;
     MKL_INT *col_ind;
     double  *values;
@@ -859,7 +859,7 @@ int run_split_m(
     int err_data = load_plink_split_m(
         read_prefix, rank, world_size,
         load_data_time, &N, &M_local,
-        &M_global, &nnz, &row_ptr,
+        &M_global, &local_nnz, &row_ptr,
         &col_ind, &values, rank == 0
     );
 
@@ -890,6 +890,9 @@ int run_split_m(
         save_time, rank == 0
     );
 
+    MKL_INT global_nnz = 0;
+    MPI_Allreduce(&local_nnz, &global_nnz, 1, MPI_MKL_INT, MPI_SUM, MPI_COMM_WORLD);
+
     // 5. Memory Cleanup
     mkl_free(K_nb);
     free(row_ptr);
@@ -898,7 +901,7 @@ int run_split_m(
 
     *N_glob_out = N;
     *M_glob_out = M_global;
-    *nnz_out = nnz;
+    *nnz_out = global_nnz;
 
     return save_err;
 }
