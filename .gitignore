@@ -2,6 +2,7 @@
 data/
 .vscode
 main
+*.sh
 
 ### C/C++
 
