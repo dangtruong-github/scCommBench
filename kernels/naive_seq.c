@@ -54,9 +54,8 @@ void block_power_iter_naive(
     const int n_iter, const MKL_INT *row_ptr,
     const MKL_INT *col_ind, const double *values,
     const char *log_dir, double *U,
-    unsigned int random_state, bool print_time
+    unsigned int random_state
 ) {
-    (void)print_time;
     if (N <= 0 || d <= 0) return;
 
     const size_t nd_elems = (size_t)N * (size_t)d;
@@ -491,13 +490,12 @@ void knn_extract_naive(
 }
 
 void calculate_naive_seq(
-    const MKL_INT N, const MKL_INT M,
-    const int d, const int n_iter,
-    const MKL_INT num_K_nbs, const MKL_INT *row_ptr,
-    const MKL_INT *col_ind, const double *values,
-    const char *log_dir, MKL_INT *K_nb,
-    double *block_power_time, double *knn_time,
-    bool print_result, const unsigned int seed
+    const MKL_INT N, const MKL_INT M, const int d,
+    const int n_iter, const MKL_INT num_K_nbs,
+    const MKL_INT *row_ptr, const MKL_INT *col_ind,
+    const double *values, const char *log_dir,
+    MKL_INT *K_nb, double *block_power_time,
+    double *knn_time, const unsigned int seed
 ) {
     CPUTimer timer, stage_timer;
     double   stage_dt = 0.0;
@@ -527,7 +525,7 @@ void calculate_naive_seq(
     cpu_timer_init(&timer, "Block Power Iteration");
     block_power_iter_naive(
         N, M, d, n_iter, row_ptr, col_ind,
-        values, log_dir, U, seed, print_result
+        values, log_dir, U, seed
     );
     *block_power_time = cpu_timer_destroy(&timer);
     time_tracker_log(0, log_dir, "04_block_power_total", *block_power_time);
@@ -560,9 +558,8 @@ int load_plink_naive_seq(
     double *load_time, MKL_INT *out_N,
     MKL_INT *out_M, MKL_INT *out_nnz,
     MKL_INT **out_row_ptr, MKL_INT **out_col_ind,
-    double **out_values, bool print_time
+    double **out_values
 ) {
-    (void)print_time;
     CPUTimer timer, step_timer;
     double   step_dt = 0.0;
     cpu_timer_init(&timer, "Load data time (mmap)");
@@ -807,9 +804,8 @@ int save_dist_mat_bin_naive_seq(
     const MKL_INT N, const unsigned int seed,
     const int d, const int n_iter,
     const MKL_INT num_K_nbs, const MKL_INT *K_nb,
-    double *save_time, bool print_time
+    double *save_time
 ) {
-    (void)print_time;
     CPUTimer timer, step_timer;
     double   step_dt = 0.0;
     cpu_timer_init(&timer, "Save KNN indices");
@@ -940,8 +936,7 @@ int run_naive_seq(
 
     int err_data = load_plink_naive_seq(
         read_prefix, log_dir, load_data_time,
-        &N, &M, &nnz, &row_ptr,
-        &col_ind, &values, true
+        &N, &M, &nnz, &row_ptr, &col_ind, &values
     );
 
     mem_tracker_log(rank, log_dir, "03_after_load_plink");
@@ -992,17 +987,16 @@ int run_naive_seq(
     time_tracker_log(rank, log_dir, "03a_alloc_K_nb", stage_dt);
 
     calculate_naive_seq(
-        N, M, d, n_iter, num_K_nbs,
-        row_ptr, col_ind, values, log_dir,
-        K_nb, block_power_time, knn_time,
-        true, seed
+        N, M, d, n_iter, num_K_nbs, row_ptr,
+        col_ind, values, log_dir, K_nb,
+        block_power_time, knn_time, seed
     );
 
     mem_tracker_log(rank, log_dir, "07_after_calculate_naive_seq");
 
     int save_err = save_dist_mat_bin_naive_seq(
-        save_path, log_dir, N, seed, d, n_iter,
-        num_K_nbs, K_nb, save_time, true
+        save_path, log_dir, N, seed, d,
+        n_iter, num_K_nbs, K_nb, save_time
     );
 
     // 5. Memory Cleanup

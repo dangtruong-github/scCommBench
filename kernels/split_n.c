@@ -101,7 +101,7 @@ void block_power_iter_split_n(
     const int n_iter, const MKL_INT *row_ptr,
     const MKL_INT *col_ind, const double *values,
     const char *log_dir, double *U_local,
-    unsigned int random_state, bool print_time
+    unsigned int random_state
 ) {
     if (M <= 0 || d <= 0) return;
 
@@ -607,7 +607,7 @@ void calculate_split_n(
     const MKL_INT *col_ind, const double *values,
     const char *log_dir, MKL_INT *K_nb,
     double *block_power_time, double *knn_time,
-    bool print_result, const unsigned int seed
+    const unsigned int seed
 ) {
     CPUTimer timer;
     const MKL_INT N_local = (N_end > N_start) ? (N_end - N_start) : 0;
@@ -635,9 +635,8 @@ void calculate_split_n(
 
     cpu_timer_init(&timer, "Block Power Iteration");
     block_power_iter_split_n(
-        N_local, M_global, d, n_iter,
-        row_ptr, col_ind, values, log_dir,
-        D_local, seed, print_result
+        N_local, M_global, d, n_iter, row_ptr,
+        col_ind, values, log_dir, D_local, seed
     );
     *block_power_time = cpu_timer_destroy(&timer);
     time_tracker_log(rank, log_dir, "04_block_power_total", *block_power_time);
@@ -676,7 +675,7 @@ int load_plink_split_n(
     MKL_INT *out_N_start, MKL_INT *out_N_end,
     MKL_INT *out_M_glob, MKL_INT *out_nnz,
     MKL_INT **out_row_ptr, MKL_INT **out_col_ind,
-    double **out_values, bool print_time
+    double **out_values
 ) {
     CPUTimer timer, step_timer;
     double   step_dt = 0.0;
@@ -915,7 +914,7 @@ int save_dist_mat_bin_split_n(
     const MKL_INT N_end, const unsigned int seed,
     const int d, const int n_iter,
     const MKL_INT num_K_nbs, const MKL_INT *K_nb,
-    const int rank, double *save_time, bool print_time
+    const int rank, double *save_time
 ) {
     CPUTimer timer, step_timer;
     double   step_dt = 0.0;
@@ -1037,9 +1036,8 @@ int run_split_n(
 
     int err_data = load_plink_split_n(
         read_prefix, log_dir, rank, world_size,
-        load_data_time, &N, &N_start, &N_end,
-        &M_global, &local_nnz, &row_ptr,
-        &col_ind, &values, rank == 0
+        load_data_time, &N, &N_start, &N_end, &M_global,
+        &local_nnz, &row_ptr, &col_ind, &values
     );
 
     mem_tracker_log(rank, log_dir, "03_after_load_plink");
@@ -1060,10 +1058,10 @@ int run_split_n(
 
     cpu_timer_init(&stage_timer, "Calculate split_n");
     calculate_split_n(
-        N, N_start, N_end, M_global, rank, world_size,
-        d, n_iter, num_K_nbs, row_ptr, col_ind,
-        values, log_dir, K_nb, block_power_time,
-        knn_time, rank == 0, seed
+        N, N_start, N_end, M_global, rank,
+        world_size, d, n_iter, num_K_nbs,
+        row_ptr, col_ind, values, log_dir,
+        K_nb, block_power_time, knn_time, seed
     );
     const double calc_dt = cpu_timer_destroy(&stage_timer);
 
@@ -1071,9 +1069,9 @@ int run_split_n(
     time_tracker_log(rank, log_dir, "07_calculate_split_n_total", calc_dt);
 
     int save_err = save_dist_mat_bin_split_n(
-        save_path, log_dir, N, N_start, N_end,
-        seed, d, n_iter, num_K_nbs, K_nb,
-        rank, save_time, rank == 0
+        save_path, log_dir, N, N_start,
+        N_end, seed, d, n_iter, num_K_nbs,
+        K_nb, rank, save_time
     );
 
     // Sum local_nnz across ranks so nnz_out matches global NNZ reported by run_split_m

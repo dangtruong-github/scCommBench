@@ -193,8 +193,8 @@ void block_power_iter_split_nm(
     const int n_iter, const MKL_INT *row_ptr,
     const MKL_INT *col_ind, const double *values,
     const char *log_dir, double *U_local,
-    const int col_id, MPI_Comm row_comm, MPI_Comm col_comm,
-    unsigned int random_state, bool print_time
+    const int col_id, MPI_Comm row_comm,
+    MPI_Comm col_comm, unsigned int random_state
 ) {
     if (d <= 0) return;
 
@@ -771,7 +771,7 @@ int load_plink_split_nm(
     MKL_INT *out_N_start, MKL_INT *out_N_end,
     MKL_INT *out_M_local, MKL_INT *out_nnz,
     MKL_INT **out_row_ptr, MKL_INT **out_col_ind,
-    double **out_values, bool print_time
+    double **out_values
 ) {
     CPUTimer timer, step_timer;
     double   step_dt = 0.0;
@@ -1031,7 +1031,7 @@ int save_dist_mat_bin_split_nm(
     const MKL_INT N_sub, const unsigned int seed,
     const int d, const int n_iter,
     const MKL_INT num_K_nbs, const MKL_INT *K_nb_sub,
-    const int rank, double *save_time, bool print_time
+    const int rank, double *save_time
 ) {
     CPUTimer timer, step_timer;
     double   step_dt = 0.0;
@@ -1196,10 +1196,10 @@ int run_split_nm(
     double  *values  = NULL;
 
     int err_data = load_plink_split_nm(
-        read_prefix, log_dir, &grid, N, M_global,
-        load_data_time, &N_start, &N_end,
-        &M_local, &local_nnz, &row_ptr,
-        &col_ind, &values, rank == 0
+        read_prefix, log_dir, &grid, N,
+        M_global, load_data_time, &N_start,
+        &N_end, &M_local, &local_nnz,
+        &row_ptr, &col_ind, &values
     );
 
     mem_tracker_log(rank, log_dir, "03_after_load_plink");
@@ -1246,10 +1246,10 @@ int run_split_nm(
 
     cpu_timer_init(&timer, "Block Power Iteration");
     block_power_iter_split_nm(
-        N_local, M_local, d, n_iter, row_ptr,
-        col_ind, values, log_dir, D_local,
-        grid.col_id, grid.row_comm, grid.col_comm,
-        seed, rank == 0
+        N_local, M_local, d, n_iter,
+        row_ptr, col_ind, values, log_dir,
+        D_local, grid.col_id, grid.row_comm,
+        grid.col_comm, seed
     );
     *block_power_time = cpu_timer_destroy(&timer);
     time_tracker_log(rank, log_dir, "04_block_power_total", *block_power_time);
@@ -1315,8 +1315,7 @@ int run_split_nm(
     // 5. Parallel pwrite of disjoint [N_start + sub_start_off, N_start + sub_end_off) slices
     int save_err = save_dist_mat_bin_split_nm(
         save_path, log_dir, N, N_start + sub_start_off, N_sub,
-        seed, d, n_iter, num_K_nbs, K_nb_sub,
-        rank, save_time, rank == 0
+        seed, d, n_iter, num_K_nbs, K_nb_sub, rank, save_time
     );
 
     cpu_timer_init(&stage_timer, "Global NNZ Allreduce");

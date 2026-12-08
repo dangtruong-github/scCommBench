@@ -241,8 +241,7 @@ int load_plink_split_m_nnz(
     double *load_time, MKL_INT *out_N,
     MKL_INT *out_M_local, MKL_INT *out_M_glob,
     MKL_INT *out_nnz, MKL_INT **out_row_ptr,
-    MKL_INT **out_col_ind, double **out_values,
-    bool print_time
+    MKL_INT **out_col_ind, double **out_values
 ) {
     CPUTimer timer, step_timer;
     double   step_dt = 0.0;
@@ -538,7 +537,7 @@ int run_split_m_nnz(
         read_prefix, log_dir, rank, world_size,
         load_data_time, &N, &M_local,
         &M_global, &local_nnz, &row_ptr,
-        &col_ind, &values, rank == 0
+        &col_ind, &values
     );
 
     mem_tracker_log(rank, log_dir, "03_after_load_plink");
@@ -599,10 +598,9 @@ int run_split_m_nnz(
 
     cpu_timer_init(&stage_timer, "Calculate split_m");
     calculate_split_m(
-        N, M_local, M_global, rank, world_size,
-        d, n_iter, num_K_nbs, row_ptr, col_ind,
-        values, log_dir, K_nb, block_power_time,
-        knn_time, rank == 0, seed
+        N, M_local, M_global, rank, world_size, d,
+        n_iter, num_K_nbs, row_ptr, col_ind, values,
+        log_dir, K_nb, block_power_time, knn_time, seed
     );
     stage_dt = cpu_timer_destroy(&stage_timer);
 
@@ -610,9 +608,9 @@ int run_split_m_nnz(
     time_tracker_log(rank, log_dir, "07_calculate_split_m_total", stage_dt);
 
     int save_err = save_dist_mat_bin_split_m(
-        save_path, log_dir, N, seed, d, n_iter,
-        num_K_nbs, K_nb, rank, world_size,
-        save_time, rank == 0
+        save_path, log_dir, N, seed, d,
+        n_iter, num_K_nbs, K_nb, rank,
+        world_size, save_time
     );
 
     if (K_nb)    mkl_free(K_nb);

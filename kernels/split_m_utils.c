@@ -77,7 +77,7 @@ void block_power_iter_split_m(
     const int n_iter, const MKL_INT *row_ptr,
     const MKL_INT *col_ind, const double *values,
     const char *log_dir, double *U,
-    unsigned int random_state, bool print_time
+    unsigned int random_state
 ) {
     if (N <= 0 || d <= 0) return;
 
@@ -579,7 +579,7 @@ void calculate_split_m(
     const MKL_INT *col_ind, const double *values,
     const char *log_dir, MKL_INT *K_nb,
     double *block_power_time, double *knn_time,
-    bool print_result, const unsigned int seed
+    const unsigned int seed
 ) {
     CPUTimer timer;
 
@@ -615,9 +615,8 @@ void calculate_split_m(
 
     cpu_timer_init(&timer, "Block Power Iteration");
     block_power_iter_split_m(
-        N, M_local, d, n_iter, row_ptr,
-        col_ind, values, log_dir, D_final,
-        seed, print_result
+        N, M_local, d, n_iter, row_ptr, col_ind,
+        values, log_dir, D_final, seed
     );
     *block_power_time = cpu_timer_destroy(&timer);
     time_tracker_log(rank, log_dir, "04_block_power_total", *block_power_time);
@@ -656,7 +655,7 @@ int save_dist_mat_bin_split_m(
     const int d, const int n_iter,
     const MKL_INT num_K_nbs, const MKL_INT *K_nb,
     const int rank, const int world_size,
-    double *save_time, bool print_time
+    double *save_time
 ) {
     CPUTimer timer, step_timer;
     double   step_dt = 0.0;
