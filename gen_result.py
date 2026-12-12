@@ -10,9 +10,9 @@ def load_plink_csr(prefix: str, N_limit: int = None) -> sp.csr_matrix:
     Reads PLINK binary files (<prefix>.bed, <prefix>.bim, <prefix>.fam) 
     and returns a scipy.sparse.csr_matrix of shape (N_samples, M_snps).
     """
-    fam_path = f"{prefix}.fam"
-    bim_path = f"{prefix}.bim"
-    bed_path = f"{prefix}.bed"
+    fam_path = f"{prefix}/data.fam"
+    bim_path = f"{prefix}/data.bim"
+    bed_path = f"{prefix}/data.bed"
 
     # 1. Count sample size N (.fam) and variant count M (.bim)
     with open(fam_path, "r") as f:
