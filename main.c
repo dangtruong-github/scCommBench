@@ -17,16 +17,23 @@ typedef struct {
 
 // Lookup table: add new modes here
 static const ModeEntry MODE_MAP[] = {
-    { "split_m",     "split M version",             run_split_m     },
-    { "naive_seq",   "naive sequential version",    run_naive_seq   },
-    { "split_n",     "split N version",             run_split_n     },
-    { "split_nm",    "split NM 2D grid version",    run_split_nm    },
-    { "split_m_nnz", "split M by nnz version",      run_split_m_nnz },
-    { "split_m_bc",  "split M interleaved version", run_split_m_bc  },
-    { "split_m_adapt",  "split M adaptive version", run_split_m_adapt  },
+    // Standard (mmap) modes
+    { "split_m",           "split M version",                      run_split_m           },
+    { "naive_seq",         "naive sequential version",             run_naive_seq         },
+    { "split_n",           "split N version",                      run_split_n           },
+    { "split_nm",          "split NM 2D grid version",             run_split_nm          },
+    { "split_m_nnz",       "split M by nnz version",               run_split_m_nnz       },
+    { "split_m_bc",        "split M interleaved version",          run_split_m_bc        },
+
+    // Adaptive (RAM cache / mmap fallback) modes
+    { "split_m_adapt",     "split M adaptive version",             run_split_m_adapt     },
+    { "naive_seq_adapt",   "naive sequential adaptive version",    run_naive_seq_adapt   },
+    { "split_n_adapt",     "split N adaptive version",             run_split_n_adapt     },
+    { "split_nm_adapt",    "split NM 2D grid adaptive version",    run_split_nm_adapt    },
+    { "split_m_nnz_adapt", "split M by nnz adaptive version",      run_split_m_nnz_adapt },
     { "split_m_bc_adapt",  "split M interleaved adaptive version", run_split_m_bc_adapt  },
-    { "split_m_nnz_adapt",  "split M by nnz adaptive version", run_split_m_nnz_adapt  },
 };
+
 static const size_t NUM_MODES = sizeof(MODE_MAP) / sizeof(MODE_MAP[0]);
 
 void print_usage(const char *prog_name) {
