@@ -16,13 +16,6 @@
     #define MPI_MKL_INT MPI_INT
 #endif
 
-// Helper to resolve the correct MPI datatype for MKL_INT automatically
-#if defined(MKL_ILP64) || (SIZEOF_MKL_INT == 8)
-    #define MPI_MKL_INT MPI_INT64_T
-#else
-    #define MPI_MKL_INT MPI_INT
-#endif
-
 typedef struct {
     double start_time;
     const char *function_name;

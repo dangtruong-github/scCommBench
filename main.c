@@ -23,6 +23,9 @@ static const ModeEntry MODE_MAP[] = {
     { "split_nm",    "split NM 2D grid version",    run_split_nm    },
     { "split_m_nnz", "split M by nnz version",      run_split_m_nnz },
     { "split_m_bc",  "split M interleaved version", run_split_m_bc  },
+    { "split_m_adapt",  "split M adaptive version", run_split_m_adapt  },
+    { "split_m_bc_adapt",  "split M interleaved adaptive version", run_split_m_bc_adapt  },
+    { "split_m_nnz_adapt",  "split M by nnz adaptive version", run_split_m_nnz_adapt  },
 };
 static const size_t NUM_MODES = sizeof(MODE_MAP) / sizeof(MODE_MAP[0]);
 
