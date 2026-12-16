@@ -728,3 +728,120 @@ void get_contiguous_range(
     *start = (MKL_INT)part_id * base + ((MKL_INT)part_id < rem ? (MKL_INT)part_id : rem);
     *end   = *start + base + ((MKL_INT)part_id < rem ? 1 : 0);
 }
+
+
+int save_dist_mat_bin_split_nm(
+    const char *file_path, const char *log_dir,
+    const MKL_INT N, const MKL_INT global_sub_start,
+    const MKL_INT N_sub, const unsigned int seed,
+    const int d, const int n_iter,
+    const MKL_INT num_K_nbs, const MKL_INT *K_nb_sub,
+    const int rank, double *save_time
+) {
+    CPUTimer timer, step_timer;
+    double   step_dt = 0.0;
+    cpu_timer_init(&timer, "Save KNN indices");
+
+    const size_t header_size = 5 * sizeof(int32_t); // 20 bytes
+
+    // 1. Rank 0 creates/truncates file and writes 32-bit binary header
+    cpu_timer_init(&step_timer, "Save Header Barrier");
+    if (rank == 0) {
+        int fd = open(file_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) {
+            perror("Rank 0 failed to create binary output file");
+            return 1;
+        }
+
+        int32_t  N_32         = (int32_t)N;
+        uint32_t seed_32      = (uint32_t)seed;
+        int32_t  d_32         = (int32_t)d;
+        int32_t  n_iter_32    = (int32_t)n_iter;
+        int32_t  num_K_nbs_32 = (int32_t)num_K_nbs;
+
+        char header_buf[32];
+        char *ptr = header_buf;
+        memcpy(ptr, &N_32,         sizeof(int32_t));  ptr += sizeof(int32_t);
+        memcpy(ptr, &seed_32,      sizeof(uint32_t)); ptr += sizeof(uint32_t);
+        memcpy(ptr, &d_32,         sizeof(int32_t));  ptr += sizeof(int32_t);
+        memcpy(ptr, &n_iter_32,    sizeof(int32_t));  ptr += sizeof(int32_t);
+        memcpy(ptr, &num_K_nbs_32, sizeof(int32_t));
+
+        if (write(fd, header_buf, header_size) != (ssize_t)header_size) {
+            perror("Error writing header");
+            close(fd);
+            return 1;
+        }
+        close(fd);
+    }
+
+    MPI_Barrier(MPI_COMM_WORLD);
+    step_dt = cpu_timer_destroy(&step_timer);
+    time_tracker_log(rank, log_dir, "08a_save_header_barrier", step_dt);
+
+    // 2. Each rank writes its disjoint [global_sub_start, global_sub_start + N_sub) slice
+    cpu_timer_init(&step_timer, "Save Convert pwrite");
+    const size_t total_elements = (N_sub > 0) ? ((size_t)N_sub * (size_t)num_K_nbs) : 0;
+    if (total_elements > 0) {
+        const size_t total_bytes  = total_elements * sizeof(int32_t);
+        const int    local_ranks  = get_local_node_ranks();
+        const size_t avail_ram    = get_available_ram_bytes();
+        const size_t per_rank_ram = avail_ram / (size_t)local_ranks;
+        if (avail_ram > 0 && total_bytes > per_rank_ram) {
+            fprintf(stderr, "[Rank %d] int32_t output buffer (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
+                    rank, total_bytes, per_rank_ram);
+            return 1;
+        }
+
+        int32_t *K_nb_32 = (int32_t *)malloc(total_bytes);
+        if (!K_nb_32) {
+            fprintf(stderr, "Rank %d failed to allocate int32_t conversion buffer\n", rank);
+            return 1;
+        }
+
+        #pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < total_elements; ++i) {
+            K_nb_32[i] = (int32_t)K_nb_sub[i];
+        }
+
+        int fd = open(file_path, O_WRONLY);
+        if (fd < 0) {
+            fprintf(stderr, "Rank %d failed opening file for pwrite\n", rank);
+            free(K_nb_32);
+            return 1;
+        }
+
+        off_t       target_offset = (off_t)header_size + ((off_t)global_sub_start * (off_t)num_K_nbs * (off_t)sizeof(int32_t));
+        size_t      bytes_written = 0;
+        const char *byte_ptr      = (const char *)K_nb_32;
+
+        while (bytes_written < total_bytes) {
+            ssize_t ret = pwrite(
+                fd, byte_ptr + bytes_written,
+                total_bytes - bytes_written,
+                target_offset + (off_t)bytes_written
+            );
+            if (ret <= 0) {
+                fprintf(stderr, "Rank %d error writing payload at offset %lld\n", rank, (long long)target_offset);
+                close(fd);
+                free(K_nb_32);
+                return 1;
+            }
+            bytes_written += (size_t)ret;
+        }
+
+        close(fd);
+        mem_tracker_log(rank, log_dir, "08_save_bin_with_int32_buf");
+        free(K_nb_32);
+    }
+    step_dt = cpu_timer_destroy(&step_timer);
+    time_tracker_log(rank, log_dir, "08b_save_convert_pwrite", step_dt);
+
+    if (rank == 0) {
+        printf("Successfully saved distributed K-nearest neighbor indices (int32_t) to %s\n", file_path);
+    }
+
+    *save_time = cpu_timer_destroy(&timer);
+    time_tracker_log(rank, log_dir, "08_save_bin_total", *save_time);
+    return 0;
+}

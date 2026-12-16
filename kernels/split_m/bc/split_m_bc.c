@@ -78,8 +78,10 @@ static MKL_INT count_local_snps_bc(
 }
 
 /**
- * Loads a block-cyclic column partition of PLINK .bed via page-aligned mmap
- * into local CSR arrays (N x M_local) with local column indices [0 .. M_local - 1].
+ * Loads a block-cyclic column partition of PLINK .bed into local CSR arrays
+ * (N x M_local) with local column indices [0 .. M_local - 1], caching owned
+ * blocks in heap RAM when within the per-rank RAM budget and falling back to
+ * page-aligned mmap otherwise.
  */
 int load_plink_split_m_bc(
     const char *prefix, const char *log_dir,
@@ -91,7 +93,7 @@ int load_plink_split_m_bc(
 ) {
     CPUTimer timer, step_timer;
     double   step_dt = 0.0;
-    cpu_timer_init(&timer, "Load data time (mmap block-cyclic)");
+    cpu_timer_init(&timer, "Load data time block-cyclic)");
 
     char path_buf[512];
     MKL_INT N = 0, M_global = 0;
@@ -139,7 +141,7 @@ int load_plink_split_m_bc(
         return 0;
     }
 
-    // --- STEP 2: Compute Tight Bounding SNP Span [first_snp, last_snp_end) for mmap ---
+    // --- STEP 2: Compute Tight Bounding SNP Span [first_snp, last_snp_end) & Local Bytes ---
     const MKL_INT first_b      = (MKL_INT)rank;
     const MKL_INT my_blocks    = (num_blocks / world_size) + (rank < (num_blocks % world_size) ? 1 : 0);
     const MKL_INT last_b       = first_b + (my_blocks - 1) * (MKL_INT)world_size;
@@ -150,8 +152,9 @@ int load_plink_split_m_bc(
 
     const off_t  byte_offset = 3 + (off_t)first_snp * (off_t)bytes_per_snp;
     const size_t span_bytes  = (size_t)(last_snp_end - first_snp) * bytes_per_snp;
+    const size_t local_bytes = (size_t)M_local * bytes_per_snp;
 
-    // --- STEP 3: Open .bed, Validate Header & Bounds, and Page-Aligned mmap ---
+    // --- STEP 3: Open .bed, Validate Header & Bounds, and Select RAM vs mmap ---
     snprintf(path_buf, sizeof(path_buf), "%s/data.bed", prefix);
     int fd = open(path_buf, O_RDONLY);
     if (fd < 0) return -2;
@@ -169,41 +172,87 @@ int load_plink_split_m_bc(
         return -5;
     }
 
-    const off_t  page_mask      = ~(off_t)(page_size - 1);
-    const off_t  aligned_offset = byte_offset & page_mask;
-    const size_t page_delta     = (size_t)(byte_offset - aligned_offset);
-    const size_t map_len        = span_bytes + page_delta;
+    // --- Synchronize RAM measurement across ranks before any large alloc ---
+    if (num_blocks >= (MKL_INT)world_size) {
+        MPI_Barrier(MPI_COMM_WORLD);
+    }
+    const int    local_ranks      = get_local_node_ranks();
+    const size_t avail_ram        = get_available_ram_bytes();
+    const size_t per_rank_ram     = (avail_ram > 0) ? (avail_ram / (size_t)local_ranks) : 0;
+    const size_t row_counts_bytes = (size_t)N * sizeof(MKL_INT);
 
-    void *mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, aligned_offset);
-    close(fd);
-    if (mapped == MAP_FAILED) {
+    if (per_rank_ram > 0 && row_counts_bytes > per_rank_ram) {
+        fprintf(stderr, "[Rank %d] row_counts (%zu bytes) exceeds per-rank RAM (%zu bytes)\n",
+                rank, row_counts_bytes, per_rank_ram);
+        close(fd);
         return -4;
     }
 
-    // Avoid kernel read-ahead into unowned interleaved blocks; prefetch owned blocks explicitly
-#ifdef POSIX_MADV_RANDOM
-    posix_madvise(mapped, map_len, POSIX_MADV_RANDOM);
-#endif
+    const size_t safe_ram_budget = (per_rank_ram > row_counts_bytes)
+        ? (size_t)((double)(per_rank_ram - row_counts_bytes) * 0.75)
+        : 0;
 
-    const unsigned char *raw_buf = (const unsigned char *)mapped + page_delta;
+    unsigned char       *heap_buf = NULL;
+    void                *mapped   = MAP_FAILED;
+    size_t               map_len  = 0;
+    const unsigned char *raw_buf  = NULL;
+    int                  use_ram  = (safe_ram_budget > 0 && local_bytes <= safe_ram_budget);
+
+    if (use_ram) {
+        heap_buf = (unsigned char *)malloc(local_bytes);
+        if (heap_buf) {
+            size_t heap_offset = 0;
+            for (MKL_INT b = first_b; b < num_blocks && use_ram; b += (MKL_INT)world_size) {
+                const MKL_INT j_start     = b * block_size;
+                const MKL_INT j_end       = (j_start + block_size < M_global) ? (j_start + block_size) : M_global;
+                const size_t  block_bytes = (size_t)(j_end - j_start) * bytes_per_snp;
+                const off_t   block_off   = 3 + (off_t)j_start * (off_t)bytes_per_snp;
+
+                size_t block_read = 0;
+                while (block_read < block_bytes) {
+                    ssize_t r = pread(fd, heap_buf + heap_offset + block_read,
+                                      block_bytes - block_read,
+                                      block_off + (off_t)block_read);
+                    if (r <= 0) {
+                        free(heap_buf);
+                        heap_buf = NULL;
+                        use_ram  = 0;
+                        break;
+                    }
+                    block_read += (size_t)r;
+                }
+                heap_offset += block_bytes;
+            }
+        } else {
+            use_ram = 0;
+        }
+    }
+
+    if (!use_ram) {
+        const off_t  page_mask      = ~(off_t)(page_size - 1);
+        const off_t  aligned_offset = byte_offset & page_mask;
+        const size_t page_delta     = (size_t)(byte_offset - aligned_offset);
+        map_len                     = span_bytes + page_delta;
+
+        mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, aligned_offset);
+        if (mapped == MAP_FAILED) {
+            close(fd);
+            return -4;
+        }
+        // Avoid kernel read-ahead into unowned interleaved blocks; prefetch owned blocks explicitly
+#ifdef POSIX_MADV_RANDOM
+        posix_madvise(mapped, map_len, POSIX_MADV_RANDOM);
+#endif
+        raw_buf = (const unsigned char *)mapped + page_delta;
+    }
+    close(fd);
 
     // --- STEP 4: Build Local CSR Matrix Across Cyclic Blocks ---
     cpu_timer_init(&step_timer, "Load Pass 1 NNZ");
-    const int    local_ranks      = get_local_node_ranks();
-    const size_t avail_ram        = get_available_ram_bytes();
-    const size_t per_rank_ram     = avail_ram / (size_t)local_ranks;
-    const size_t row_counts_bytes = (size_t)N * sizeof(MKL_INT);
-
-    if (avail_ram > 0 && row_counts_bytes > per_rank_ram) {
-        fprintf(stderr, "[Rank %d] row_counts (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
-                rank, row_counts_bytes, per_rank_ram);
-        munmap(mapped, map_len);
-        return -4;
-    }
-
     MKL_INT *row_counts = (MKL_INT *)calloc((size_t)N, sizeof(MKL_INT));
     if (!row_counts) {
-        munmap(mapped, map_len);
+        if (heap_buf) free(heap_buf);
+        if (mapped != MAP_FAILED) munmap(mapped, map_len);
         return -4;
     }
 
@@ -211,29 +260,10 @@ int load_plink_split_m_bc(
     const MKL_INT tail_base  = full_bytes * 4;
     MKL_INT       total_nnz  = 0;
 
-    // Pass 1: Count non-zeros per sample row across all owned cyclic blocks
-    for (MKL_INT b = first_b; b < num_blocks; b += (MKL_INT)world_size) {
-        const MKL_INT j_start = b * block_size;
-        const MKL_INT j_end   = (j_start + block_size < M_global) ? (j_start + block_size) : M_global;
-        const MKL_INT b_len   = j_end - j_start;
-
-        const unsigned char *block_ptr = raw_buf + (size_t)(j_start - first_snp) * bytes_per_snp;
-
-#ifdef POSIX_MADV_WILLNEED
-        MKL_INT next_b = b + (MKL_INT)world_size;
-        if (next_b < num_blocks) {
-            MKL_INT nj_start = next_b * block_size;
-            MKL_INT nj_end   = (nj_start + block_size < M_global) ? (nj_start + block_size) : M_global;
-            advise_mmap_range(
-                raw_buf + (size_t)(nj_start - first_snp) * bytes_per_snp,
-                (size_t)(nj_end - nj_start) * bytes_per_snp,
-                POSIX_MADV_WILLNEED
-            );
-        }
-#endif
-
-        for (MKL_INT bj = 0; bj < b_len; ++bj) {
-            const unsigned char *snp_ptr = block_ptr + (size_t)bj * bytes_per_snp;
+    // Pass 1: Count non-zeros per sample row
+    if (use_ram) {
+        for (MKL_INT j = 0; j < M_local; ++j) {
+            const unsigned char *snp_ptr = heap_buf + (size_t)j * bytes_per_snp;
 
             for (MKL_INT byte_idx = 0; byte_idx < full_bytes; ++byte_idx) {
                 uint8_t byte = snp_ptr[byte_idx];
@@ -260,6 +290,56 @@ int load_plink_split_m_bc(
                 }
             }
         }
+    } else {
+        for (MKL_INT b = first_b; b < num_blocks; b += (MKL_INT)world_size) {
+            const MKL_INT j_start = b * block_size;
+            const MKL_INT j_end   = (j_start + block_size < M_global) ? (j_start + block_size) : M_global;
+            const MKL_INT b_len   = j_end - j_start;
+
+            const unsigned char *block_ptr = raw_buf + (size_t)(j_start - first_snp) * bytes_per_snp;
+
+#ifdef POSIX_MADV_WILLNEED
+            MKL_INT next_b = b + (MKL_INT)world_size;
+            if (next_b < num_blocks) {
+                MKL_INT nj_start = next_b * block_size;
+                MKL_INT nj_end   = (nj_start + block_size < M_global) ? (nj_start + block_size) : M_global;
+                advise_mmap_range(
+                    raw_buf + (size_t)(nj_start - first_snp) * bytes_per_snp,
+                    (size_t)(nj_end - nj_start) * bytes_per_snp,
+                    POSIX_MADV_WILLNEED
+                );
+            }
+#endif
+
+            for (MKL_INT bj = 0; bj < b_len; ++bj) {
+                const unsigned char *snp_ptr = block_ptr + (size_t)bj * bytes_per_snp;
+
+                for (MKL_INT byte_idx = 0; byte_idx < full_bytes; ++byte_idx) {
+                    uint8_t byte = snp_ptr[byte_idx];
+                    MKL_INT i    = byte_idx * 4;
+
+                    uint8_t c0 = (byte >> 1) & 0x01;
+                    uint8_t c1 = (byte >> 3) & 0x01;
+                    uint8_t c2 = (byte >> 5) & 0x01;
+                    uint8_t c3 = (byte >> 7) & 0x01;
+
+                    row_counts[i]     += c0;
+                    row_counts[i + 1] += c1;
+                    row_counts[i + 2] += c2;
+                    row_counts[i + 3] += c3;
+                    total_nnz += (c0 + c1 + c2 + c3);
+                }
+
+                if (tail_base < N) {
+                    uint8_t last_byte = snp_ptr[full_bytes];
+                    for (MKL_INT i = tail_base; i < N; ++i) {
+                        uint8_t c = (last_byte >> ((i - tail_base) * 2 + 1)) & 0x01;
+                        row_counts[i] += c;
+                        total_nnz += c;
+                    }
+                }
+            }
+        }
     }
     step_dt = cpu_timer_destroy(&step_timer);
     time_tracker_log(rank, log_dir, "02b_load_plink_pass1_nnz", step_dt);
@@ -272,13 +352,42 @@ int load_plink_split_m_bc(
         nnz_alloc_elems * (sizeof(MKL_INT) + sizeof(double)) +
         (size_t)N * sizeof(MKL_INT);
 
-    const size_t cur_avail_ram    = get_available_ram_bytes();
-    const size_t cur_per_rank_ram = cur_avail_ram / (size_t)local_ranks;
+    size_t cur_avail_ram    = get_available_ram_bytes();
+    size_t cur_per_rank_ram = cur_avail_ram / (size_t)local_ranks;
+
+    // If holding heap_buf leaves too little RAM for CSR, drop cache & fallback to mmap
+    if (heap_buf && cur_avail_ram > 0 && csr_alloc_bytes > cur_per_rank_ram) {
+        free(heap_buf);
+        heap_buf = NULL;
+        use_ram  = 0;
+
+        int fd2 = open(path_buf, O_RDONLY);
+        if (fd2 < 0) { free(row_counts); return -2; }
+
+        const off_t  page_mask      = ~(off_t)(page_size - 1);
+        const off_t  aligned_offset = byte_offset & page_mask;
+        const size_t page_delta     = (size_t)(byte_offset - aligned_offset);
+        map_len                     = span_bytes + page_delta;
+
+        mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd2, aligned_offset);
+        close(fd2);
+        if (mapped == MAP_FAILED) { free(row_counts); return -4; }
+
+#ifdef POSIX_MADV_RANDOM
+        posix_madvise(mapped, map_len, POSIX_MADV_RANDOM);
+#endif
+        raw_buf = (const unsigned char *)mapped + page_delta;
+
+        cur_avail_ram    = get_available_ram_bytes();
+        cur_per_rank_ram = cur_avail_ram / (size_t)local_ranks;
+    }
+
     if (cur_avail_ram > 0 && csr_alloc_bytes > cur_per_rank_ram) {
         fprintf(stderr, "[Rank %d] Local CSR allocation (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
                 rank, csr_alloc_bytes, cur_per_rank_ram);
         free(row_counts);
-        munmap(mapped, map_len);
+        if (heap_buf) free(heap_buf);
+        if (mapped != MAP_FAILED) munmap(mapped, map_len);
         return -4;
     }
 
@@ -294,7 +403,8 @@ int load_plink_split_m_bc(
         free(col_ind);
         free(values);
         free(curr_pos);
-        munmap(mapped, map_len);
+        if (heap_buf) free(heap_buf);
+        if (mapped != MAP_FAILED) munmap(mapped, map_len);
         return -4;
     }
 
@@ -307,30 +417,10 @@ int load_plink_split_m_bc(
 
     // Pass 2: Populate contiguous local column indices [0 .. M_local - 1] and values
     static const double GENO_LUT[4] = {0.0, 0.0, 1.0, 2.0};
-    MKL_INT local_j = 0;
 
-    for (MKL_INT b = first_b; b < num_blocks; b += (MKL_INT)world_size) {
-        const MKL_INT j_start = b * block_size;
-        const MKL_INT j_end   = (j_start + block_size < M_global) ? (j_start + block_size) : M_global;
-        const MKL_INT b_len   = j_end - j_start;
-
-        const unsigned char *block_ptr = raw_buf + (size_t)(j_start - first_snp) * bytes_per_snp;
-
-#ifdef POSIX_MADV_WILLNEED
-        MKL_INT next_b = b + (MKL_INT)world_size;
-        if (next_b < num_blocks) {
-            MKL_INT nj_start = next_b * block_size;
-            MKL_INT nj_end   = (nj_start + block_size < M_global) ? (nj_start + block_size) : M_global;
-            advise_mmap_range(
-                raw_buf + (size_t)(nj_start - first_snp) * bytes_per_snp,
-                (size_t)(nj_end - nj_start) * bytes_per_snp,
-                POSIX_MADV_WILLNEED
-            );
-        }
-#endif
-
-        for (MKL_INT bj = 0; bj < b_len; ++bj, ++local_j) {
-            const unsigned char *snp_ptr = block_ptr + (size_t)bj * bytes_per_snp;
+    if (use_ram) {
+        for (MKL_INT j = 0; j < M_local; ++j) {
+            const unsigned char *snp_ptr = heap_buf + (size_t)j * bytes_per_snp;
 
             for (MKL_INT byte_idx = 0; byte_idx < full_bytes; ++byte_idx) {
                 uint8_t byte = snp_ptr[byte_idx];
@@ -343,22 +433,22 @@ int load_plink_split_m_bc(
 
                 if (b0 & 0x02) {
                     MKL_INT idx  = curr_pos[i]++;
-                    col_ind[idx] = local_j;
+                    col_ind[idx] = j;
                     values[idx]  = GENO_LUT[b0];
                 }
                 if (b1 & 0x02) {
                     MKL_INT idx  = curr_pos[i + 1]++;
-                    col_ind[idx] = local_j;
+                    col_ind[idx] = j;
                     values[idx]  = GENO_LUT[b1];
                 }
                 if (b2 & 0x02) {
                     MKL_INT idx  = curr_pos[i + 2]++;
-                    col_ind[idx] = local_j;
+                    col_ind[idx] = j;
                     values[idx]  = GENO_LUT[b2];
                 }
                 if (b3 & 0x02) {
                     MKL_INT idx  = curr_pos[i + 3]++;
-                    col_ind[idx] = local_j;
+                    col_ind[idx] = j;
                     values[idx]  = GENO_LUT[b3];
                 }
             }
@@ -369,22 +459,93 @@ int load_plink_split_m_bc(
                     uint8_t bits = (last_byte >> ((i - tail_base) * 2)) & 0x03;
                     if (bits & 0x02) {
                         MKL_INT idx  = curr_pos[i]++;
-                        col_ind[idx] = local_j;
+                        col_ind[idx] = j;
                         values[idx]  = GENO_LUT[bits];
                     }
                 }
             }
         }
+    } else {
+        MKL_INT local_j = 0;
+
+        for (MKL_INT b = first_b; b < num_blocks; b += (MKL_INT)world_size) {
+            const MKL_INT j_start = b * block_size;
+            const MKL_INT j_end   = (j_start + block_size < M_global) ? (j_start + block_size) : M_global;
+            const MKL_INT b_len   = j_end - j_start;
+
+            const unsigned char *block_ptr = raw_buf + (size_t)(j_start - first_snp) * bytes_per_snp;
+
+#ifdef POSIX_MADV_WILLNEED
+            MKL_INT next_b = b + (MKL_INT)world_size;
+            if (next_b < num_blocks) {
+                MKL_INT nj_start = next_b * block_size;
+                MKL_INT nj_end   = (nj_start + block_size < M_global) ? (nj_start + block_size) : M_global;
+                advise_mmap_range(
+                    raw_buf + (size_t)(nj_start - first_snp) * bytes_per_snp,
+                    (size_t)(nj_end - nj_start) * bytes_per_snp,
+                    POSIX_MADV_WILLNEED
+                );
+            }
+#endif
+
+            for (MKL_INT bj = 0; bj < b_len; ++bj, ++local_j) {
+                const unsigned char *snp_ptr = block_ptr + (size_t)bj * bytes_per_snp;
+
+                for (MKL_INT byte_idx = 0; byte_idx < full_bytes; ++byte_idx) {
+                    uint8_t byte = snp_ptr[byte_idx];
+                    MKL_INT i    = byte_idx * 4;
+
+                    uint8_t b0 = byte & 0x03;
+                    uint8_t b1 = (byte >> 2) & 0x03;
+                    uint8_t b2 = (byte >> 4) & 0x03;
+                    uint8_t b3 = (byte >> 6) & 0x03;
+
+                    if (b0 & 0x02) {
+                        MKL_INT idx  = curr_pos[i]++;
+                        col_ind[idx] = local_j;
+                        values[idx]  = GENO_LUT[b0];
+                    }
+                    if (b1 & 0x02) {
+                        MKL_INT idx  = curr_pos[i + 1]++;
+                        col_ind[idx] = local_j;
+                        values[idx]  = GENO_LUT[b1];
+                    }
+                    if (b2 & 0x02) {
+                        MKL_INT idx  = curr_pos[i + 2]++;
+                        col_ind[idx] = local_j;
+                        values[idx]  = GENO_LUT[b2];
+                    }
+                    if (b3 & 0x02) {
+                        MKL_INT idx  = curr_pos[i + 3]++;
+                        col_ind[idx] = local_j;
+                        values[idx]  = GENO_LUT[b3];
+                    }
+                }
+
+                if (tail_base < N) {
+                    uint8_t last_byte = snp_ptr[full_bytes];
+                    for (MKL_INT i = tail_base; i < N; ++i) {
+                        uint8_t bits = (last_byte >> ((i - tail_base) * 2)) & 0x03;
+                        if (bits & 0x02) {
+                            MKL_INT idx  = curr_pos[i]++;
+                            col_ind[idx] = local_j;
+                            values[idx]  = GENO_LUT[bits];
+                        }
+                    }
+                }
+            }
 
 #ifdef POSIX_MADV_DONTNEED
-        advise_mmap_range(block_ptr, (size_t)b_len * bytes_per_snp, POSIX_MADV_DONTNEED);
+            advise_mmap_range(block_ptr, (size_t)b_len * bytes_per_snp, POSIX_MADV_DONTNEED);
 #endif
+        }
     }
     step_dt = cpu_timer_destroy(&step_timer);
     time_tracker_log(rank, log_dir, "02c_load_plink_pass2_csr", step_dt);
 
     mem_tracker_log(rank, log_dir, "02_load_plink_before_munmap");
-    munmap(mapped, map_len);
+    if (heap_buf) free(heap_buf);
+    if (mapped != MAP_FAILED) munmap(mapped, map_len);
     free(curr_pos);
 
     *load_time   = cpu_timer_destroy(&timer);
@@ -483,7 +644,7 @@ int run_split_m_bc(
     mem_tracker_log(rank, log_dir, "03a_alloc_K_nb");
     time_tracker_log(rank, log_dir, "03a_alloc_K_nb", stage_dt);
 
-    cpu_timer_init(&stage_timer, "Calculate split_m");
+    cpu_timer_init(&stage_timer, "Calculate split_m_bc");
     calculate_split_m(
         N, M_local, M_global, rank, world_size, d,
         n_iter, num_K_nbs, row_ptr, col_ind, values,
@@ -491,8 +652,8 @@ int run_split_m_bc(
     );
     stage_dt = cpu_timer_destroy(&stage_timer);
 
-    mem_tracker_log(rank, log_dir, "07_after_calculate_split_m");
-    time_tracker_log(rank, log_dir, "07_calculate_split_m_total", stage_dt);
+    mem_tracker_log(rank, log_dir, "07_after_calculate_split_m_bc");
+    time_tracker_log(rank, log_dir, "07_calculate_split_m_bc_total", stage_dt);
 
     int save_err = save_dist_mat_bin_split_m(
         save_path, log_dir, N, seed, d,
