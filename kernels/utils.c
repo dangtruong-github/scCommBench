@@ -286,3 +286,16 @@ void time_tracker_finish(int rank, const char *log_dir, int world_size) {
 
     free(stats);
 }
+
+int get_local_node_ranks(void) {
+    int world_rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
+
+    MPI_Comm node_comm;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, world_rank, MPI_INFO_NULL, &node_comm);
+    int local_ranks = 1;
+    MPI_Comm_size(node_comm, &local_ranks);
+    MPI_Comm_free(&node_comm);
+
+    return (local_ranks > 0) ? local_ranks : 1;
+}

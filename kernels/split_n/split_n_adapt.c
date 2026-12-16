@@ -4,7 +4,8 @@
 #include <fcntl.h>
 #include <sys/types.h>
 
-#include "kernels.h"
+#include "../kernels.h"
+#include "utils.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -13,48 +14,6 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-
-extern void get_start_end_4aligned(
-    const MKL_INT N, const int rank, const int world_size,
-    MKL_INT *N_start, MKL_INT *N_end
-);
-
-extern void calculate_split_n(
-    const MKL_INT N, const MKL_INT N_start,
-    const MKL_INT N_end, const MKL_INT M_global,
-    const int rank, const int world_size,
-    const int d, const int n_iter,
-    const MKL_INT num_K_nbs, const MKL_INT *row_ptr,
-    const MKL_INT *col_ind, const double *values,
-    const char *log_dir, MKL_INT *K_nb,
-    double *block_power_time, double *knn_time,
-    const unsigned int seed
-);
-
-extern int save_dist_mat_bin_split_n(
-    const char *file_path, const char *log_dir,
-    const MKL_INT N, const MKL_INT N_start,
-    const MKL_INT N_end, const unsigned int seed,
-    const int d, const int n_iter,
-    const MKL_INT num_K_nbs, const MKL_INT *K_nb,
-    const int rank, double *save_time
-);
-
-/**
- * Queries the number of MPI ranks sharing the local physical node.
- */
-static int get_local_node_ranks(void) {
-    int world_rank = 0;
-    MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
-
-    MPI_Comm node_comm;
-    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, world_rank, MPI_INFO_NULL, &node_comm);
-    int local_ranks = 1;
-    MPI_Comm_size(node_comm, &local_ranks);
-    MPI_Comm_free(&node_comm);
-
-    return (local_ranks > 0) ? local_ranks : 1;
-}
 
 /**
  * Populates heap_buf (M_global * slice_bytes) with each SNP's 4-sample-aligned

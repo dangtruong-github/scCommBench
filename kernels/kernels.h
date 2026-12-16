@@ -230,3 +230,4 @@ void time_tracker_init(int rank, const char *log_dir);
 void time_tracker_log(int rank, const char *log_dir, const char *stage, double elapsed_sec);
 void time_tracker_log_iter(int rank, const char *log_dir, const char *stage, int iter, double elapsed_sec);
 void time_tracker_finish(int rank, const char *log_dir, int world_size);
+int get_local_node_ranks(void);

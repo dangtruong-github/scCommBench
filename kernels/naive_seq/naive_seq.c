@@ -1,6 +1,7 @@
 #define _XOPEN_SOURCE 700
 
-#include "kernels.h"
+#include "../kernels.h"
+#include "utils.h"
 
 #include <fcntl.h>
 #include <stdint.h>
@@ -11,24 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-extern void calculate_naive_seq(
-    const MKL_INT N, const MKL_INT M, const int d,
-    const int n_iter, const MKL_INT num_K_nbs,
-    const MKL_INT *row_ptr, const MKL_INT *col_ind,
-    const double *values, const char *log_dir,
-    MKL_INT *K_nb, double *block_power_time,
-    double *knn_time, const unsigned int seed
-);
-
-extern int save_dist_mat_bin_naive_seq(
-    const char *file_path, const char *log_dir,
-    const MKL_INT N, const unsigned int seed,
-    const int d, const int n_iter,
-    const MKL_INT num_K_nbs, const MKL_INT *K_nb,
-    double *save_time
-);
-
-int load_plink_naive_seq_adapt(
+int load_plink_naive_seq(
     const char *prefix, const char *log_dir,
     double *load_time, MKL_INT *out_N,
     MKL_INT *out_M, MKL_INT *out_nnz,
@@ -37,7 +21,7 @@ int load_plink_naive_seq_adapt(
 ) {
     CPUTimer timer, step_timer;
     double   step_dt = 0.0;
-    cpu_timer_init(&timer, "Load data time (adaptive naive_seq)");
+    cpu_timer_init(&timer, "Load data time (mmap)");
 
     char path_buf[512];
 
@@ -56,11 +40,11 @@ int load_plink_naive_seq_adapt(
         return -1;
     }
 
-    const size_t bytes_per_snp = ((size_t)N + 3) / 4;
-    const size_t total_bytes   = (size_t)M * bytes_per_snp;
-    const off_t  file_req_size = 3 + (off_t)total_bytes;
+    size_t bytes_per_snp = ((size_t)N + 3) / 4;
+    size_t total_bytes   = (size_t)M * bytes_per_snp;
+    off_t  file_req_size = 3 + (off_t)total_bytes;
 
-    // --- STEP 2: Open .bed, Validate Header & Size, and Select RAM vs mmap ---
+    // --- STEP 2: Open .bed, Validate Header & Size, and mmap ---
     snprintf(path_buf, sizeof(path_buf), "%s/data.bed", prefix);
     int fd = open(path_buf, O_RDONLY);
     if (fd < 0) {
@@ -76,7 +60,7 @@ int load_plink_naive_seq_adapt(
         return -3;
     }
 
-    // Verify file bounds before pread/mmap so a truncated .bed cannot trigger SIGBUS
+    // Verify file bounds before mmap so a truncated .bed cannot trigger SIGBUS
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size < file_req_size) {
         close(fd);
@@ -84,72 +68,37 @@ int load_plink_naive_seq_adapt(
         return -5;
     }
 
-    const size_t avail_ram        = get_available_ram_bytes();
-    const size_t row_counts_bytes = (size_t)N * sizeof(MKL_INT);
-
-    if (avail_ram > 0 && row_counts_bytes > avail_ram) {
-        fprintf(stderr, "row_counts (%zu bytes) exceeds available RAM (%zu bytes)\n",
-                row_counts_bytes, avail_ram);
-        close(fd);
+    // Offset 0 is always page-aligned; skip the 3-byte magic header via pointer arithmetic
+    size_t map_len = (size_t)file_req_size;
+    void *mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd); // File descriptor can be closed immediately after mmap
+    if (mapped == MAP_FAILED) {
         cpu_timer_destroy(&timer);
         return -4;
     }
 
-    const size_t safe_ram_budget = (avail_ram > row_counts_bytes)
-        ? (size_t)((double)(avail_ram - row_counts_bytes) * 0.75)
-        : 0;
-
-    unsigned char       *heap_buf = NULL;
-    void                *mapped   = MAP_FAILED;
-    const size_t         map_len  = (size_t)file_req_size;
-    const unsigned char *raw_buf  = NULL;
-    int                  use_ram  = (safe_ram_budget > 0 && total_bytes <= safe_ram_budget);
-
-    if (use_ram) {
-        heap_buf = (unsigned char *)malloc(total_bytes);
-        if (heap_buf) {
-            size_t total_read = 0;
-            while (total_read < total_bytes) {
-                ssize_t r = pread(
-                    fd, heap_buf + total_read,
-                    total_bytes - total_read,
-                    (off_t)3 + (off_t)total_read
-                );
-                if (r <= 0) {
-                    free(heap_buf);
-                    heap_buf = NULL;
-                    use_ram  = 0;
-                    break;
-                }
-                total_read += (size_t)r;
-            }
-            raw_buf = heap_buf;
-        } else {
-            use_ram = 0;
-        }
-    }
-
-    if (!use_ram) {
-        // Offset 0 is always page-aligned; skip the 3-byte magic header via pointer arithmetic
-        mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (mapped == MAP_FAILED) {
-            close(fd);
-            cpu_timer_destroy(&timer);
-            return -4;
-        }
-#ifdef POSIX_MADV_SEQUENTIAL
+    #ifdef POSIX_MADV_SEQUENTIAL
         posix_madvise(mapped, map_len, POSIX_MADV_SEQUENTIAL);
-#endif
-        raw_buf = (const unsigned char *)mapped + 3;
-    }
-    close(fd);
+    #endif
 
-    // --- STEP 3: Build CSR Matrix ---
+    const unsigned char *raw_buf = (const unsigned char *)mapped + 3;
+
+    // --- STEP 3: Build CSR Matrix Directly from Mapped Pages ---
     cpu_timer_init(&step_timer, "Load Pass 1 NNZ");
+    const size_t avail_ram        = get_available_ram_bytes();
+    const size_t row_counts_bytes = (size_t)N * sizeof(MKL_INT);
+    if (avail_ram > 0 && row_counts_bytes > avail_ram) {
+        fprintf(stderr, "row_counts (%zu bytes) exceeds available RAM (%zu bytes)\n",
+                row_counts_bytes, avail_ram);
+        munmap(mapped, map_len);
+        cpu_timer_destroy(&step_timer);
+        cpu_timer_destroy(&timer);
+        return -4;
+    }
+
     MKL_INT *row_counts = (MKL_INT *)calloc((size_t)N, sizeof(MKL_INT));
     if (!row_counts) {
-        if (heap_buf) free(heap_buf);
-        if (mapped != MAP_FAILED) munmap(mapped, map_len);
+        munmap(mapped, map_len);
         cpu_timer_destroy(&step_timer);
         cpu_timer_destroy(&timer);
         return -4;
@@ -157,7 +106,7 @@ int load_plink_naive_seq_adapt(
 
     const MKL_INT full_bytes = N / 4;
     const MKL_INT tail_base  = full_bytes * 4;
-    MKL_INT       total_nnz  = 0;
+    MKL_INT total_nnz = 0;
 
     // Pass 1: Count non-zeros per sample row (4 samples unpacked per byte)
     for (MKL_INT j = 0; j < M; ++j) {
@@ -165,7 +114,7 @@ int load_plink_naive_seq_adapt(
 
         for (MKL_INT b = 0; b < full_bytes; ++b) {
             uint8_t byte = snp_ptr[b];
-            MKL_INT i    = b * 4;
+            MKL_INT i = b * 4;
 
             // Bit 1 is set iff genotype is 0b10 (1.0) or 0b11 (2.0)
             uint8_t c0 = (byte >> 1) & 0x01;
@@ -200,45 +149,12 @@ int load_plink_naive_seq_adapt(
         nnz_alloc_elems * (sizeof(MKL_INT) + sizeof(double)) +
         (size_t)N * sizeof(MKL_INT);
 
-    size_t cur_avail_ram = get_available_ram_bytes();
-
-    // If holding heap_buf leaves too little RAM for CSR, drop cache & fallback to mmap
-    if (heap_buf && cur_avail_ram > 0 && csr_alloc_bytes > cur_avail_ram) {
-        free(heap_buf);
-        heap_buf = NULL;
-        use_ram  = 0;
-
-        int fd2 = open(path_buf, O_RDONLY);
-        if (fd2 < 0) {
-            free(row_counts);
-            cpu_timer_destroy(&step_timer);
-            cpu_timer_destroy(&timer);
-            return -2;
-        }
-
-        mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd2, 0);
-        close(fd2);
-        if (mapped == MAP_FAILED) {
-            free(row_counts);
-            cpu_timer_destroy(&step_timer);
-            cpu_timer_destroy(&timer);
-            return -4;
-        }
-
-#ifdef POSIX_MADV_SEQUENTIAL
-        posix_madvise(mapped, map_len, POSIX_MADV_SEQUENTIAL);
-#endif
-        raw_buf = (const unsigned char *)mapped + 3;
-
-        cur_avail_ram = get_available_ram_bytes();
-    }
-
+    const size_t cur_avail_ram = get_available_ram_bytes();
     if (cur_avail_ram > 0 && csr_alloc_bytes > cur_avail_ram) {
         fprintf(stderr, "CSR allocation (%zu bytes) exceeds available RAM (%zu bytes)\n",
                 csr_alloc_bytes, cur_avail_ram);
         free(row_counts);
-        if (heap_buf) free(heap_buf);
-        if (mapped != MAP_FAILED) munmap(mapped, map_len);
+        munmap(mapped, map_len);
         cpu_timer_destroy(&step_timer);
         cpu_timer_destroy(&timer);
         return -4;
@@ -256,8 +172,7 @@ int load_plink_naive_seq_adapt(
         free(col_ind);
         free(values);
         free(curr_pos);
-        if (heap_buf) free(heap_buf);
-        if (mapped != MAP_FAILED) munmap(mapped, map_len);
+        munmap(mapped, map_len);
         cpu_timer_destroy(&step_timer);
         cpu_timer_destroy(&timer);
         return -4;
@@ -266,15 +181,13 @@ int load_plink_naive_seq_adapt(
     row_ptr[0] = 0;
     for (MKL_INT i = 0; i < N; ++i) {
         row_ptr[i + 1] = row_ptr[i] + row_counts[i];
-        curr_pos[i]    = row_ptr[i];
+        curr_pos[i] = row_ptr[i];
     }
     free(row_counts);
 
-    if (!use_ram && mapped != MAP_FAILED) {
-#ifdef POSIX_MADV_SEQUENTIAL
+    #ifdef POSIX_MADV_SEQUENTIAL
         posix_madvise(mapped, map_len, POSIX_MADV_SEQUENTIAL);
-#endif
-    }
+    #endif
 
     // Pass 2: Populate column indices [0 .. M - 1] and values
     static const double GENO_LUT[4] = {0.0, 0.0, 1.0, 2.0};
@@ -284,7 +197,7 @@ int load_plink_naive_seq_adapt(
 
         for (MKL_INT b = 0; b < full_bytes; ++b) {
             uint8_t byte = snp_ptr[b];
-            MKL_INT i    = b * 4;
+            MKL_INT i = b * 4;
 
             uint8_t b0 = byte & 0x03;
             uint8_t b1 = (byte >> 2) & 0x03;
@@ -292,22 +205,22 @@ int load_plink_naive_seq_adapt(
             uint8_t b3 = (byte >> 6) & 0x03;
 
             if (b0 & 0x02) {
-                MKL_INT idx  = curr_pos[i]++;
+                MKL_INT idx = curr_pos[i]++;
                 col_ind[idx] = j;
                 values[idx]  = GENO_LUT[b0];
             }
             if (b1 & 0x02) {
-                MKL_INT idx  = curr_pos[i + 1]++;
+                MKL_INT idx = curr_pos[i + 1]++;
                 col_ind[idx] = j;
                 values[idx]  = GENO_LUT[b1];
             }
             if (b2 & 0x02) {
-                MKL_INT idx  = curr_pos[i + 2]++;
+                MKL_INT idx = curr_pos[i + 2]++;
                 col_ind[idx] = j;
                 values[idx]  = GENO_LUT[b2];
             }
             if (b3 & 0x02) {
-                MKL_INT idx  = curr_pos[i + 3]++;
+                MKL_INT idx = curr_pos[i + 3]++;
                 col_ind[idx] = j;
                 values[idx]  = GENO_LUT[b3];
             }
@@ -318,7 +231,7 @@ int load_plink_naive_seq_adapt(
             for (MKL_INT i = tail_base; i < N; ++i) {
                 uint8_t bits = (last_byte >> ((i - tail_base) * 2)) & 0x03;
                 if (bits & 0x02) {
-                    MKL_INT idx  = curr_pos[i]++;
+                    MKL_INT idx = curr_pos[i]++;
                     col_ind[idx] = j;
                     values[idx]  = GENO_LUT[bits];
                 }
@@ -329,8 +242,7 @@ int load_plink_naive_seq_adapt(
     time_tracker_log(0, log_dir, "02b_load_plink_pass2_csr", step_dt);
 
     mem_tracker_log(0, log_dir, "02_load_plink_before_munmap");
-    if (heap_buf) free(heap_buf);
-    if (mapped != MAP_FAILED) munmap(mapped, map_len);
+    munmap(mapped, map_len);
     free(curr_pos);
 
     *load_time   = cpu_timer_destroy(&timer);
@@ -346,7 +258,7 @@ int load_plink_naive_seq_adapt(
     return 0;
 }
 
-int run_naive_seq_adapt(
+int run_naive_seq(
     const int rank, const int world_size, const int d,
     const int n_iter, const unsigned int seed,
     const MKL_INT num_K_nbs, const char *read_prefix,
@@ -371,7 +283,7 @@ int run_naive_seq_adapt(
     MKL_INT *col_ind = NULL;
     double  *values  = NULL;
 
-    int err_data = load_plink_naive_seq_adapt(
+    int err_data = load_plink_naive_seq(
         read_prefix, log_dir, load_data_time,
         &N, &M, &nnz, &row_ptr, &col_ind, &values
     );
@@ -429,7 +341,7 @@ int run_naive_seq_adapt(
         block_power_time, knn_time, seed
     );
 
-    mem_tracker_log(rank, log_dir, "07_after_calculate_naive_seq_adapt");
+    mem_tracker_log(rank, log_dir, "07_after_calculate_naive_seq");
 
     int save_err = save_dist_mat_bin_naive_seq(
         save_path, log_dir, N, seed, d,

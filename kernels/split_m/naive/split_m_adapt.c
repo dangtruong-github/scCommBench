@@ -4,8 +4,8 @@
 #include <fcntl.h>
 #include <sys/types.h>
 
-#include "kernels.h"
-#include "split_m_utils.h"
+#include "../../kernels.h"
+#include "../utils.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -14,23 +14,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 
-/**
- * Queries the number of MPI ranks sharing the local physical node.
- */
-static int get_local_node_ranks(void) {
-    int world_rank = 0;
-    MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
-
-    MPI_Comm node_comm;
-    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, world_rank, MPI_INFO_NULL, &node_comm);
-    int local_ranks = 1;
-    MPI_Comm_size(node_comm, &local_ranks);
-    MPI_Comm_free(&node_comm);
-
-    return (local_ranks > 0) ? local_ranks : 1;
-}
-
-int load_plink_split_m(
+int load_plink_split_m_adapt(
     const char *prefix, const char *log_dir,
     const int rank, const int world_size,
     double *load_time, MKL_INT *out_N,
@@ -40,7 +24,7 @@ int load_plink_split_m(
 ) {
     CPUTimer timer, step_timer;
     double   step_dt = 0.0;
-    cpu_timer_init(&timer, "Load data time (mmap)");
+    cpu_timer_init(&timer, "Load data time (adaptive)");
 
     char path_buf[512];
     MKL_INT N = 0, M_global = 0;
@@ -69,7 +53,6 @@ int load_plink_split_m(
     MKL_INT M_local = base_M + (rank < rem ? 1 : 0);
     MKL_INT j_start = rank * base_M + (rank < rem ? rank : rem);
 
-    // Handle edge case where world_size > M_global (mmap fails if length == 0)
     if (M_local == 0) {
         MKL_INT *row_ptr = (MKL_INT *)calloc((size_t)N + 1, sizeof(MKL_INT));
         if (!row_ptr) return -4;
@@ -91,7 +74,7 @@ int load_plink_split_m(
     off_t  byte_offset   = 3 + (off_t)j_start * (off_t)bytes_per_snp;
     size_t local_bytes   = (size_t)M_local * bytes_per_snp;
 
-    // --- STEP 3: Open .bed, Validate Header & Size, and Page-Aligned mmap ---
+    // --- STEP 3: Open .bed, Validate Header & Size ---
     snprintf(path_buf, sizeof(path_buf), "%s/data.bed", prefix);
     int fd = open(path_buf, O_RDONLY);
     if (fd < 0) return -2;
@@ -103,52 +86,85 @@ int load_plink_split_m(
         return -3;
     }
 
-    // Verify file bounds before mmap so a truncated .bed cannot trigger SIGBUS
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size < byte_offset + (off_t)local_bytes) {
         close(fd);
         return -5;
     }
 
-    // mmap requires offset to be a multiple of the OS page size
-    long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size <= 0) page_size = 4096;
-
-    off_t  page_mask      = ~(off_t)(page_size - 1);
-    off_t  aligned_offset = byte_offset & page_mask;
-    size_t page_delta     = (size_t)(byte_offset - aligned_offset);
-    size_t map_len        = local_bytes + page_delta;
-
-    void *mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, aligned_offset);
-    close(fd); // File descriptor can be closed immediately after mmap
-    if (mapped == MAP_FAILED) {
-        return -4;
-    }
-
-    // Advise kernel for sequential streaming & aggressive page eviction
-    #ifdef POSIX_MADV_SEQUENTIAL
-        posix_madvise(mapped, map_len, POSIX_MADV_SEQUENTIAL);
-    #endif
-
-    const unsigned char *raw_buf = (const unsigned char *)mapped + page_delta;
-
-    // --- STEP 4: Build Local CSR Matrix Directly from Mapped Pages ---
-    cpu_timer_init(&step_timer, "Load Pass 1 NNZ");
-    const int    local_ranks  = get_local_node_ranks();
-    const size_t avail_ram    = get_available_ram_bytes();
-    const size_t per_rank_ram = avail_ram / (size_t)local_ranks;
-
+    // --- Synchronize RAM measurement across ranks before any large alloc ---
+    MPI_Barrier(MPI_COMM_WORLD);
+    const int    local_ranks      = get_local_node_ranks();
+    const size_t avail_ram        = get_available_ram_bytes();
+    const size_t per_rank_ram     = (avail_ram > 0) ? (avail_ram / (size_t)local_ranks) : 0;
     const size_t row_counts_bytes = (size_t)N * sizeof(MKL_INT);
-    if (avail_ram > 0 && row_counts_bytes > per_rank_ram) {
-        fprintf(stderr, "[Rank %d] row_counts (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
+
+    if (per_rank_ram > 0 && row_counts_bytes > per_rank_ram) {
+        fprintf(stderr, "[Rank %d] row_counts (%zu bytes) exceeds per-rank RAM (%zu bytes)\n",
                 rank, row_counts_bytes, per_rank_ram);
-        munmap(mapped, map_len);
+        close(fd);
         return -4;
     }
 
+    const size_t safe_ram_budget = (per_rank_ram > row_counts_bytes)
+        ? (size_t)((double)(per_rank_ram - row_counts_bytes) * 0.75)
+        : 0;
+
+    unsigned char       *heap_buf = NULL;
+    void                *mapped   = MAP_FAILED;
+    size_t               map_len  = 0;
+    const unsigned char *raw_buf  = NULL;
+    int                  use_ram  = (safe_ram_budget > 0 && local_bytes <= safe_ram_budget);
+
+    if (use_ram) {
+        heap_buf = (unsigned char *)malloc(local_bytes);
+        if (heap_buf) {
+            size_t total_read = 0;
+            while (total_read < local_bytes) {
+                ssize_t r = pread(fd, heap_buf + total_read,
+                                  local_bytes - total_read,
+                                  byte_offset + (off_t)total_read);
+                if (r <= 0) {
+                    free(heap_buf);
+                    heap_buf = NULL;
+                    use_ram = 0;
+                    break;
+                }
+                total_read += (size_t)r;
+            }
+            raw_buf = heap_buf;
+        } else {
+            use_ram = 0;
+        }
+    }
+
+    if (!use_ram) {
+        long page_size = sysconf(_SC_PAGESIZE);
+        if (page_size <= 0) page_size = 4096;
+
+        off_t  page_mask      = ~(off_t)(page_size - 1);
+        off_t  aligned_offset = byte_offset & page_mask;
+        size_t page_delta     = (size_t)(byte_offset - aligned_offset);
+        map_len               = local_bytes + page_delta;
+
+        mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, aligned_offset);
+        if (mapped == MAP_FAILED) {
+            close(fd);
+            return -4;
+        }
+        #ifdef POSIX_MADV_SEQUENTIAL
+            posix_madvise(mapped, map_len, POSIX_MADV_SEQUENTIAL);
+        #endif
+        raw_buf = (const unsigned char *)mapped + page_delta;
+    }
+    close(fd);
+
+    // --- STEP 4: Build Local CSR Matrix ---
+    cpu_timer_init(&step_timer, "Load Pass 1 NNZ");
     MKL_INT *row_counts = (MKL_INT *)calloc((size_t)N, sizeof(MKL_INT));
     if (!row_counts) {
-        munmap(mapped, map_len);
+        if (heap_buf) free(heap_buf);
+        if (mapped != MAP_FAILED) munmap(mapped, map_len);
         return -4;
     }
 
@@ -156,7 +172,7 @@ int load_plink_split_m(
     const MKL_INT tail_base  = full_bytes * 4;
     MKL_INT total_nnz = 0;
 
-    // Pass 1: Count non-zeros per sample row (4 samples unpacked per byte)
+    // Pass 1: Count non-zeros per sample row
     for (MKL_INT j = 0; j < M_local; ++j) {
         const unsigned char *snp_ptr = raw_buf + (size_t)j * bytes_per_snp;
 
@@ -164,7 +180,6 @@ int load_plink_split_m(
             uint8_t byte = snp_ptr[b];
             MKL_INT i = b * 4;
 
-            // Bit 1 is set iff genotype is 0b10 (1.0) or 0b11 (2.0)
             uint8_t c0 = (byte >> 1) & 0x01;
             uint8_t c1 = (byte >> 3) & 0x01;
             uint8_t c2 = (byte >> 5) & 0x01;
@@ -197,17 +212,47 @@ int load_plink_split_m(
         nnz_alloc_elems * (sizeof(MKL_INT) + sizeof(double)) +
         (size_t)N * sizeof(MKL_INT);
 
-    const size_t cur_avail_ram    = get_available_ram_bytes();
-    const size_t cur_per_rank_ram = cur_avail_ram / (size_t)local_ranks;
+    size_t cur_avail_ram    = get_available_ram_bytes();
+    size_t cur_per_rank_ram = cur_avail_ram / (size_t)local_ranks;
+
+    // If holding heap_buf leaves too little RAM for CSR, drop cache & fallback to mmap
+    if (heap_buf && cur_avail_ram > 0 && csr_alloc_bytes > cur_per_rank_ram) {
+        free(heap_buf);
+        heap_buf = NULL;
+        use_ram  = 0;
+
+        int fd2 = open(path_buf, O_RDONLY);
+        if (fd2 < 0) { free(row_counts); return -2; }
+
+        long page_size = sysconf(_SC_PAGESIZE);
+        if (page_size <= 0) page_size = 4096;
+        off_t  page_mask      = ~(off_t)(page_size - 1);
+        off_t  aligned_offset = byte_offset & page_mask;
+        size_t page_delta     = (size_t)(byte_offset - aligned_offset);
+        map_len               = local_bytes + page_delta;
+
+        mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd2, aligned_offset);
+        close(fd2);
+        if (mapped == MAP_FAILED) { free(row_counts); return -4; }
+
+        #ifdef POSIX_MADV_SEQUENTIAL
+            posix_madvise(mapped, map_len, POSIX_MADV_SEQUENTIAL);
+        #endif
+        raw_buf = (const unsigned char *)mapped + page_delta;
+
+        cur_avail_ram    = get_available_ram_bytes();
+        cur_per_rank_ram = cur_avail_ram / (size_t)local_ranks;
+    }
+
     if (cur_avail_ram > 0 && csr_alloc_bytes > cur_per_rank_ram) {
         fprintf(stderr, "[Rank %d] Local CSR allocation (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
                 rank, csr_alloc_bytes, cur_per_rank_ram);
         free(row_counts);
-        munmap(mapped, map_len);
+        if (heap_buf) free(heap_buf);
+        if (mapped != MAP_FAILED) munmap(mapped, map_len);
         return -4;
     }
 
-    // Allocate output CSR arrays
     MKL_INT *row_ptr  = (MKL_INT *)malloc(((size_t)N + 1) * sizeof(MKL_INT));
     MKL_INT *col_ind  = (MKL_INT *)malloc(nnz_alloc_elems * sizeof(MKL_INT));
     double  *values   = (double *)malloc(nnz_alloc_elems * sizeof(double));
@@ -219,7 +264,8 @@ int load_plink_split_m(
         free(col_ind);
         free(values);
         free(curr_pos);
-        munmap(mapped, map_len);
+        if (heap_buf) free(heap_buf);
+        if (mapped != MAP_FAILED) munmap(mapped, map_len);
         return -4;
     }
 
@@ -230,10 +276,11 @@ int load_plink_split_m(
     }
     free(row_counts);
 
-    // Reset sequential read-ahead hint for the second pass over the mapped region
-    #ifdef POSIX_MADV_SEQUENTIAL
-        posix_madvise(mapped, map_len, POSIX_MADV_SEQUENTIAL);
-    #endif
+    if (!use_ram && mapped != MAP_FAILED) {
+        #ifdef POSIX_MADV_SEQUENTIAL
+            posix_madvise(mapped, map_len, POSIX_MADV_SEQUENTIAL);
+        #endif
+    }
 
     // Pass 2: Populate local column indices [0 .. M_local - 1] and values
     static const double GENO_LUT[4] = {0.0, 0.0, 1.0, 2.0};
@@ -287,9 +334,9 @@ int load_plink_split_m(
     step_dt = cpu_timer_destroy(&step_timer);
     time_tracker_log(rank, log_dir, "02c_load_plink_pass2_csr", step_dt);
 
-    // Release mapped pages and scratch array
     mem_tracker_log(rank, log_dir, "02_load_plink_before_munmap");
-    munmap(mapped, map_len);
+    if (heap_buf) free(heap_buf);
+    if (mapped != MAP_FAILED) munmap(mapped, map_len);
     free(curr_pos);
 
     *load_time   = cpu_timer_destroy(&timer);
@@ -306,7 +353,7 @@ int load_plink_split_m(
     return 0;
 }
 
-int run_split_m(
+int run_split_m_adapt(
     const int rank, const int world_size, const int d,
     const int n_iter, const unsigned int seed,
     const MKL_INT num_K_nbs, const char *read_prefix,
@@ -326,7 +373,7 @@ int run_split_m(
     MKL_INT *col_ind = NULL;
     double  *values  = NULL;
 
-    int err_data = load_plink_split_m(
+    int err_data = load_plink_split_m_adapt(
         read_prefix, log_dir, rank, world_size,
         load_data_time, &N, &M_local, &M_global,
         &local_nnz, &row_ptr, &col_ind, &values
@@ -372,7 +419,7 @@ int run_split_m(
     mem_tracker_log(rank, log_dir, "03a_alloc_K_nb");
     time_tracker_log(rank, log_dir, "03a_alloc_K_nb", stage_dt);
 
-    cpu_timer_init(&stage_timer, "Calculate split_m");
+    cpu_timer_init(&stage_timer, "Calculate split_m_adapt");
     calculate_split_m(
         N, M_local, M_global, rank, world_size, d,
         n_iter, num_K_nbs, row_ptr, col_ind, values,
@@ -380,8 +427,8 @@ int run_split_m(
     );
     stage_dt = cpu_timer_destroy(&stage_timer);
 
-    mem_tracker_log(rank, log_dir, "07_after_calculate_split_m");
-    time_tracker_log(rank, log_dir, "07_calculate_split_m_total", stage_dt);
+    mem_tracker_log(rank, log_dir, "07_after_calculate_split_m_adapt");
+    time_tracker_log(rank, log_dir, "07_calculate_split_m_adapt_total", stage_dt);
 
     int save_err = save_dist_mat_bin_split_m(
         save_path, log_dir, N, seed, d,

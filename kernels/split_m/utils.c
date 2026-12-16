@@ -4,8 +4,8 @@
 #include <fcntl.h>
 #include <sys/types.h>
 
-#include "kernels.h"
-#include "split_m_utils.h"
+#include "../kernels.h"
+#include "utils.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -13,22 +13,6 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-
-/**
- * Queries the number of MPI ranks sharing the local physical node.
- */
-static int get_local_node_ranks(void) {
-    int world_rank = 0;
-    MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
-
-    MPI_Comm node_comm;
-    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, world_rank, MPI_INFO_NULL, &node_comm);
-    int local_ranks = 1;
-    MPI_Comm_size(node_comm, &local_ranks);
-    MPI_Comm_free(&node_comm);
-
-    return (local_ranks > 0) ? local_ranks : 1;
-}
 
 /**
  * Globally orthonormalizes column-partitioned V (M_local x d, Row-Major)
