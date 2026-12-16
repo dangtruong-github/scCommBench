@@ -1427,7 +1427,7 @@ static int save_dist_mat_bin_i32(
  * 4. Main Entrypoint: run_naive_seq
  * ============================================================================ */
 
-int run_naive_seq_tp(
+int run_naive_seq_dual_csr(
     const int rank, const int world_size, const int d,
     const int n_iter, const unsigned int seed,
     const MKL_INT num_K_nbs, const char *read_prefix,
