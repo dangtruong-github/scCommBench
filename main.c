@@ -17,15 +17,19 @@ typedef struct {
 
 // Lookup table: add new modes here
 static const ModeEntry MODE_MAP[] = {
-    { "split_m",            "split M version",                   run_split_m            },
-    { "naive_seq",          "naive sequential version",          run_naive_seq          },
-    { "split_n",            "split N version",                   run_split_n            },
-    { "split_nm",           "split NM 2D grid version",          run_split_nm           },
-    { "split_m_nnz",        "split M by nnz version",            run_split_m_nnz        },
-    { "split_m_bc",         "split M interleaved version",       run_split_m_bc         },
+    { "split_m",              "split M version",                      run_split_m              },
+    { "naive_seq",            "naive sequential version",             run_naive_seq            },
+    { "split_n",              "split N version",                      run_split_n              },
+    { "split_nm",             "split NM 2D grid version",             run_split_nm             },
+    { "split_m_nnz",          "split M by nnz version",               run_split_m_nnz          },
+    { "split_m_bc",           "split M interleaved version",          run_split_m_bc           },
 
-    { "naive_seq_dual_csr", "naive dual csr sequential version", run_naive_seq_dual_csr },
-    { "split_m_dual_csr",   "split M dual csr version",          run_split_m_dual_csr   },
+    { "naive_seq_dual_csr",   "naive dual csr sequential version",    run_naive_seq_dual_csr   },
+    { "split_m_dual_csr",     "split M dual csr version",             run_split_m_dual_csr     },
+    { "split_n_dual_csr",     "split N dual csr version",             run_split_n_dual_csr     },
+    { "split_nm_dual_csr",    "split NM 2D grid dual csr version",    run_split_nm_dual_csr    },
+    { "split_m_nnz_dual_csr", "split M by nnz dual csr version",      run_split_m_nnz_dual_csr },
+    { "split_m_bc_dual_csr",  "split M interleaved dual csr version", run_split_m_bc_dual_csr  },
 };
 
 static const size_t NUM_MODES = sizeof(MODE_MAP) / sizeof(MODE_MAP[0]);
