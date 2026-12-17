@@ -30,6 +30,8 @@ static const ModeEntry MODE_MAP[] = {
     { "split_nm_dual_csr",    "split NM 2D grid dual csr version",    run_split_nm_dual_csr    },
     { "split_m_nnz_dual_csr", "split M by nnz dual csr version",      run_split_m_nnz_dual_csr },
     { "split_m_bc_dual_csr",  "split M interleaved dual csr version", run_split_m_bc_dual_csr  },
+
+    { "naive_seq_tp",   "naive transposed sequential version",    run_naive_seq_tp   },  
 };
 
 static const size_t NUM_MODES = sizeof(MODE_MAP) / sizeof(MODE_MAP[0]);

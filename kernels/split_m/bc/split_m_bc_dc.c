@@ -23,19 +23,6 @@
  * Internal Data Structures & Low-RAM Scratch Helpers
  * ============================================================================ */
 
-typedef struct {
-    MKL_INT  rows;
-    MKL_INT  cols;
-    MKL_INT  nnz;
-    MKL_INT *row_ptr;       /* length rows + 1 */
-    MKL_INT *col_ind;       /* length max(nnz, 1) */
-    double  *values;        /* length max(nnz, 1) */
-    int      is_mmap;       /* 0 = heap (free), 1 = disk-backed mmap (munmap) */
-    size_t   row_ptr_bytes;
-    size_t   col_ind_bytes;
-    size_t   values_bytes;
-} LocalCsrMatrix;
-
 /* Prototypes implemented in utils_2.c */
 void calculate_dual_csr_split_m(
     const MKL_INT N, const MKL_INT M_local,
@@ -57,77 +44,6 @@ int save_dist_mat_bin_i32_split_m(
     const int rank, const int world_size,
     double *save_time
 );
-
-static void local_csr_free(LocalCsrMatrix *mat) {
-    if (!mat) return;
-    if (mat->is_mmap) {
-        if (mat->row_ptr && mat->row_ptr != MAP_FAILED && mat->row_ptr_bytes > 0) {
-            munmap(mat->row_ptr, mat->row_ptr_bytes);
-        }
-        if (mat->col_ind && mat->col_ind != MAP_FAILED && mat->col_ind_bytes > 0) {
-            munmap(mat->col_ind, mat->col_ind_bytes);
-        }
-        if (mat->values && mat->values != MAP_FAILED && mat->values_bytes > 0) {
-            munmap(mat->values, mat->values_bytes);
-        }
-    } else {
-        free(mat->row_ptr);
-        free(mat->col_ind);
-        free(mat->values);
-    }
-    memset(mat, 0, sizeof(*mat));
-}
-
-static int write_all_bytes(int fd, const void *buf, size_t total_bytes) {
-    size_t written = 0;
-    const char *ptr = (const char *)buf;
-    while (written < total_bytes) {
-        ssize_t n = write(fd, ptr + written, total_bytes - written);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) return -1;
-        written += (size_t)n;
-    }
-    return 0;
-}
-
-static const char *get_scratch_dir(void) {
-    const char *dir = getenv("TMPDIR");
-    if (dir && dir[0] != '\0') return dir;
-    dir = getenv("SCRATCH");
-    if (dir && dir[0] != '\0') return dir;
-    return "/tmp";
-}
-
-static int open_unlinked_scratch_fd(const int rank, const char *tag) {
-    char tmpl[512];
-    const char *scratch = get_scratch_dir();
-    int n = snprintf(tmpl, sizeof(tmpl), "%s/plink_bc_r%d_%s_XXXXXX", scratch, rank, tag);
-    if (n < 0 || (size_t)n >= sizeof(tmpl)) {
-        return -1;
-    }
-    int fd = mkstemp(tmpl);
-    if (fd >= 0) {
-        unlink(tmpl);
-    }
-    return fd;
-}
-
-static inline int64_t lower_bound_mkl(
-    const MKL_INT *arr, int64_t lo, int64_t hi, MKL_INT target
-) {
-    while (lo < hi) {
-        int64_t mid = lo + ((hi - lo) >> 1);
-        if (arr[mid] < target) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
-}
 
 /* ============================================================================
  * 1A. Block-Cyclic Geometry Helpers
@@ -322,9 +238,9 @@ static int build_local_xt_from_bed_bc(
         out_xt->col_ind_bytes = col_ind_bytes;
         out_xt->values_bytes  = values_bytes;
     } else {
-        int fd_rp  = open_unlinked_scratch_fd(rank, "xt_bc_rowptr");
-        int fd_ci  = open_unlinked_scratch_fd(rank, "xt_bc_colind");
-        int fd_val = open_unlinked_scratch_fd(rank, "xt_bc_values");
+        int fd_rp  = open_unlinked_scratch_fd(rank, "xt_bc_rowptr", "plink_bc");
+        int fd_ci  = open_unlinked_scratch_fd(rank, "xt_bc_colind", "plink_bc");
+        int fd_val = open_unlinked_scratch_fd(rank, "xt_bc_values", "plink_bc");
         if (fd_rp < 0 || fd_ci < 0 || fd_val < 0) {
             if (fd_rp  >= 0) close(fd_rp);
             if (fd_ci  >= 0) close(fd_ci);
@@ -589,9 +505,9 @@ static int build_local_x_from_xt_stripmined(
         return 0;
     }
 
-    int fd_rp  = open_unlinked_scratch_fd(rank, "x_bc_rowptr");
-    int fd_ci  = open_unlinked_scratch_fd(rank, "x_bc_colind");
-    int fd_val = open_unlinked_scratch_fd(rank, "x_bc_values");
+    int fd_rp  = open_unlinked_scratch_fd(rank, "x_bc_rowptr", "plink_bc");
+    int fd_ci  = open_unlinked_scratch_fd(rank, "x_bc_colind", "plink_bc");
+    int fd_val = open_unlinked_scratch_fd(rank, "x_bc_values", "plink_bc");
     if (fd_rp < 0 || fd_ci < 0 || fd_val < 0) {
         if (fd_rp  >= 0) close(fd_rp);
         if (fd_ci  >= 0) close(fd_ci);

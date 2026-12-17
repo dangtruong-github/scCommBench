@@ -16,384 +16,12 @@
 #include <unistd.h>
 
 /* ============================================================================
- * Internal Data Structures & Low-RAM Utilities
- * ============================================================================ */
-
-typedef struct {
-    MKL_INT  rows;
-    MKL_INT  cols;
-    MKL_INT  nnz;
-    MKL_INT *row_ptr;       /* length rows + 1 */
-    MKL_INT *col_ind;       /* length max(nnz, 1) */
-    double  *values;        /* length max(nnz, 1) */
-    int      is_mmap;       /* 0 = heap (free), 1 = disk-backed mmap (munmap) */
-    size_t   row_ptr_bytes;
-    size_t   col_ind_bytes;
-    size_t   values_bytes;
-} CsrMatrix;
-
-static void csr_free(CsrMatrix *mat) {
-    if (!mat) return;
-    if (mat->is_mmap) {
-        if (mat->row_ptr && mat->row_ptr != MAP_FAILED && mat->row_ptr_bytes > 0) {
-            munmap(mat->row_ptr, mat->row_ptr_bytes);
-        }
-        if (mat->col_ind && mat->col_ind != MAP_FAILED && mat->col_ind_bytes > 0) {
-            munmap(mat->col_ind, mat->col_ind_bytes);
-        }
-        if (mat->values && mat->values != MAP_FAILED && mat->values_bytes > 0) {
-            munmap(mat->values, mat->values_bytes);
-        }
-    } else {
-        free(mat->row_ptr);
-        free(mat->col_ind);
-        free(mat->values);
-    }
-    memset(mat, 0, sizeof(*mat));
-}
-
-static int write_all_bytes(int fd, const void *buf, size_t total_bytes) {
-    size_t written = 0;
-    const char *ptr = (const char *)buf;
-    while (written < total_bytes) {
-        ssize_t n = write(fd, ptr + written, total_bytes - written);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) return -1;
-        written += (size_t)n;
-    }
-    return 0;
-}
-
-static const char *get_scratch_dir(void) {
-    const char *dir = getenv("TMPDIR");
-    if (dir && dir[0] != '\0') return dir;
-    dir = getenv("SCRATCH");
-    if (dir && dir[0] != '\0') return dir;
-    return "/tmp";
-}
-
-static int open_unlinked_scratch_fd(const char *tag) {
-    char tmpl[512];
-    const char *scratch = get_scratch_dir();
-    int n = snprintf(tmpl, sizeof(tmpl), "%s/plink_dual_%s_XXXXXX", scratch, tag);
-    if (n < 0 || (size_t)n >= sizeof(tmpl)) {
-        return -1;
-    }
-    int fd = mkstemp(tmpl);
-    if (fd >= 0) {
-        unlink(tmpl); /* Automatically reclaims disk space on close/munmap */
-    }
-    return fd;
-}
-
-static inline int64_t lower_bound_mkl(
-    const MKL_INT *arr, int64_t lo, int64_t hi, MKL_INT target
-) {
-    while (lo < hi) {
-        int64_t mid = lo + ((hi - lo) >> 1);
-        if (arr[mid] < target) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
-}
-
-/* ============================================================================
- * 1A. Build X^T (M x N) Sequentially from PLINK .bed
- * ============================================================================ */
-
-static int build_xt_from_bed(
-    const unsigned char *raw_buf, void *mapped_base, const size_t map_len,
-    const MKL_INT N, const MKL_INT M, const int64_t total_nnz_64,
-    const bool use_heap_xt, const char *log_dir, CsrMatrix *out_xt
-) {
-    memset(out_xt, 0, sizeof(*out_xt));
-
-    CPUTimer step_timer;
-    cpu_timer_init(&step_timer, "Load Pass 2 Xt CSR");
-
-#ifdef POSIX_MADV_SEQUENTIAL
-    posix_madvise(mapped_base, map_len, POSIX_MADV_SEQUENTIAL);
-#endif
-
-    const MKL_INT total_nnz       = (MKL_INT)total_nnz_64;
-    const size_t  nnz_alloc_elems = (total_nnz_64 > 0) ? (size_t)total_nnz_64 : 1;
-    const size_t  row_ptr_bytes   = ((size_t)M + 1) * sizeof(MKL_INT);
-    const size_t  col_ind_bytes   = nnz_alloc_elems * sizeof(MKL_INT);
-    const size_t  values_bytes    = nnz_alloc_elems * sizeof(double);
-
-    const size_t  bytes_per_snp   = ((size_t)N + 3) / 4;
-    const MKL_INT full_bytes      = N / 4;
-    const MKL_INT tail_base       = full_bytes * 4;
-    const size_t  evict_stride    = 64ULL * 1024ULL * 1024ULL;
-    size_t        last_evicted    = 0;
-
-    static const double GENO_LUT[4] = {0.0, 0.0, 1.0, 2.0};
-
-    if (use_heap_xt) {
-        MKL_INT *row_ptr = (MKL_INT *)malloc(row_ptr_bytes);
-        MKL_INT *col_ind = (MKL_INT *)malloc(col_ind_bytes);
-        double  *values  = (double *)malloc(values_bytes);
-
-        if (!row_ptr || !col_ind || !values) {
-            free(row_ptr);
-            free(col_ind);
-            free(values);
-            cpu_timer_destroy(&step_timer);
-            return -4;
-        }
-
-        if (total_nnz_64 == 0) {
-            col_ind[0] = 0;
-            values[0]  = 0.0;
-        }
-
-        MKL_INT write_idx = 0;
-        row_ptr[0] = 0;
-
-        for (MKL_INT j = 0; j < M; ++j) {
-            const size_t snp_off = (size_t)j * bytes_per_snp;
-            const unsigned char *snp_ptr = raw_buf + snp_off;
-
-            for (MKL_INT b = 0; b < full_bytes; ++b) {
-                uint8_t byte = snp_ptr[b];
-                if ((byte & 0xAA) == 0) continue;
-
-                MKL_INT i  = b * 4;
-                uint8_t b0 = byte & 0x03;
-                uint8_t b1 = (byte >> 2) & 0x03;
-                uint8_t b2 = (byte >> 4) & 0x03;
-                uint8_t b3 = (byte >> 6) & 0x03;
-
-                if (b0 & 0x02) {
-                    col_ind[write_idx] = i;
-                    values[write_idx]  = GENO_LUT[b0];
-                    write_idx++;
-                }
-                if (b1 & 0x02) {
-                    col_ind[write_idx] = i + 1;
-                    values[write_idx]  = GENO_LUT[b1];
-                    write_idx++;
-                }
-                if (b2 & 0x02) {
-                    col_ind[write_idx] = i + 2;
-                    values[write_idx]  = GENO_LUT[b2];
-                    write_idx++;
-                }
-                if (b3 & 0x02) {
-                    col_ind[write_idx] = i + 3;
-                    values[write_idx]  = GENO_LUT[b3];
-                    write_idx++;
-                }
-            }
-
-            if (tail_base < N) {
-                uint8_t last_byte = snp_ptr[full_bytes];
-                for (MKL_INT i = tail_base; i < N; ++i) {
-                    uint8_t bits = (last_byte >> ((i - tail_base) * 2)) & 0x03;
-                    if (bits & 0x02) {
-                        col_ind[write_idx] = i;
-                        values[write_idx]  = GENO_LUT[bits];
-                        write_idx++;
-                    }
-                }
-            }
-
-            row_ptr[j + 1] = write_idx;
-
-#ifdef POSIX_MADV_DONTNEED
-            if (snp_off - last_evicted >= evict_stride) {
-                advise_mmap_range((char *)mapped_base + last_evicted, snp_off - last_evicted, POSIX_MADV_DONTNEED);
-                last_evicted = snp_off;
-            }
-#endif
-        }
-
-        out_xt->rows          = M;
-        out_xt->cols          = N;
-        out_xt->nnz           = total_nnz;
-        out_xt->row_ptr       = row_ptr;
-        out_xt->col_ind       = col_ind;
-        out_xt->values        = values;
-        out_xt->is_mmap       = 0;
-        out_xt->row_ptr_bytes = row_ptr_bytes;
-        out_xt->col_ind_bytes = col_ind_bytes;
-        out_xt->values_bytes  = values_bytes;
-    } else {
-        int fd_rp  = open_unlinked_scratch_fd("xt_rowptr");
-        int fd_ci  = open_unlinked_scratch_fd("xt_colind");
-        int fd_val = open_unlinked_scratch_fd("xt_values");
-        if (fd_rp < 0 || fd_ci < 0 || fd_val < 0) {
-            if (fd_rp  >= 0) close(fd_rp);
-            if (fd_ci  >= 0) close(fd_ci);
-            if (fd_val >= 0) close(fd_val);
-            cpu_timer_destroy(&step_timer);
-            return -4;
-        }
-
-        enum { STAGE_CAP = 8192 };
-        MKL_INT rp_stage[STAGE_CAP];
-        MKL_INT ci_stage[STAGE_CAP];
-        double  val_stage[STAGE_CAP];
-        size_t  rp_cnt  = 0;
-        size_t  nnz_cnt = 0;
-
-        MKL_INT write_idx = 0;
-        rp_stage[rp_cnt++] = 0;
-
-        int io_err = 0;
-        for (MKL_INT j = 0; j < M && !io_err; ++j) {
-            const size_t snp_off = (size_t)j * bytes_per_snp;
-            const unsigned char *snp_ptr = raw_buf + snp_off;
-
-            for (MKL_INT b = 0; b < full_bytes; ++b) {
-                uint8_t byte = snp_ptr[b];
-                if ((byte & 0xAA) == 0) continue;
-
-                MKL_INT i = b * 4;
-                uint8_t bits_arr[4] = {
-                    (uint8_t)(byte & 0x03),
-                    (uint8_t)((byte >> 2) & 0x03),
-                    (uint8_t)((byte >> 4) & 0x03),
-                    (uint8_t)((byte >> 6) & 0x03)
-                };
-
-                for (int lane = 0; lane < 4; ++lane) {
-                    if (bits_arr[lane] & 0x02) {
-                        ci_stage[nnz_cnt]  = i + lane;
-                        val_stage[nnz_cnt] = GENO_LUT[bits_arr[lane]];
-                        nnz_cnt++;
-                        write_idx++;
-
-                        if (nnz_cnt == STAGE_CAP) {
-                            if (write_all_bytes(fd_ci, ci_stage, STAGE_CAP * sizeof(MKL_INT)) != 0 ||
-                                write_all_bytes(fd_val, val_stage, STAGE_CAP * sizeof(double)) != 0) {
-                                io_err = 1;
-                                break;
-                            }
-                            nnz_cnt = 0;
-                        }
-                    }
-                }
-                if (io_err) break;
-            }
-
-            if (!io_err && tail_base < N) {
-                uint8_t last_byte = snp_ptr[full_bytes];
-                for (MKL_INT i = tail_base; i < N; ++i) {
-                    uint8_t bits = (last_byte >> ((i - tail_base) * 2)) & 0x03;
-                    if (bits & 0x02) {
-                        ci_stage[nnz_cnt]  = i;
-                        val_stage[nnz_cnt] = GENO_LUT[bits];
-                        nnz_cnt++;
-                        write_idx++;
-
-                        if (nnz_cnt == STAGE_CAP) {
-                            if (write_all_bytes(fd_ci, ci_stage, STAGE_CAP * sizeof(MKL_INT)) != 0 ||
-                                write_all_bytes(fd_val, val_stage, STAGE_CAP * sizeof(double)) != 0) {
-                                io_err = 1;
-                                break;
-                            }
-                            nnz_cnt = 0;
-                        }
-                    }
-                }
-            }
-
-            if (!io_err) {
-                rp_stage[rp_cnt++] = write_idx;
-                if (rp_cnt == STAGE_CAP) {
-                    if (write_all_bytes(fd_rp, rp_stage, STAGE_CAP * sizeof(MKL_INT)) != 0) {
-                        io_err = 1;
-                    }
-                    rp_cnt = 0;
-                }
-            }
-
-#ifdef POSIX_MADV_DONTNEED
-            if (snp_off - last_evicted >= evict_stride) {
-                advise_mmap_range((char *)mapped_base + last_evicted, snp_off - last_evicted, POSIX_MADV_DONTNEED);
-                last_evicted = snp_off;
-            }
-#endif
-        }
-
-        if (!io_err && total_nnz_64 == 0) {
-            ci_stage[0]  = 0;
-            val_stage[0] = 0.0;
-            nnz_cnt      = 1;
-        }
-
-        if (!io_err && rp_cnt > 0) {
-            if (write_all_bytes(fd_rp, rp_stage, rp_cnt * sizeof(MKL_INT)) != 0) io_err = 1;
-        }
-        if (!io_err && nnz_cnt > 0) {
-            if (write_all_bytes(fd_ci, ci_stage, nnz_cnt * sizeof(MKL_INT)) != 0 ||
-                write_all_bytes(fd_val, val_stage, nnz_cnt * sizeof(double)) != 0) {
-                io_err = 1;
-            }
-        }
-
-        if (io_err) {
-            close(fd_rp);
-            close(fd_ci);
-            close(fd_val);
-            cpu_timer_destroy(&step_timer);
-            return -4;
-        }
-
-        MKL_INT *rp_map  = (MKL_INT *)mmap(NULL, row_ptr_bytes, PROT_READ, MAP_PRIVATE, fd_rp, 0);
-        MKL_INT *ci_map  = (MKL_INT *)mmap(NULL, col_ind_bytes, PROT_READ, MAP_PRIVATE, fd_ci, 0);
-        double  *val_map = (double *)mmap(NULL, values_bytes,  PROT_READ, MAP_PRIVATE, fd_val, 0);
-
-        close(fd_rp);
-        close(fd_ci);
-        close(fd_val);
-
-        if (rp_map == MAP_FAILED || ci_map == MAP_FAILED || val_map == MAP_FAILED) {
-            if (rp_map  != MAP_FAILED) munmap(rp_map, row_ptr_bytes);
-            if (ci_map  != MAP_FAILED) munmap(ci_map, col_ind_bytes);
-            if (val_map != MAP_FAILED) munmap(val_map, values_bytes);
-            cpu_timer_destroy(&step_timer);
-            return -4;
-        }
-
-#ifdef POSIX_MADV_DONTNEED
-        advise_mmap_range(rp_map,  row_ptr_bytes, POSIX_MADV_DONTNEED);
-        advise_mmap_range(ci_map,  col_ind_bytes, POSIX_MADV_DONTNEED);
-        advise_mmap_range(val_map, values_bytes,  POSIX_MADV_DONTNEED);
-#endif
-
-        out_xt->rows          = M;
-        out_xt->cols          = N;
-        out_xt->nnz           = total_nnz;
-        out_xt->row_ptr       = rp_map;
-        out_xt->col_ind       = ci_map;
-        out_xt->values        = val_map;
-        out_xt->is_mmap       = 1;
-        out_xt->row_ptr_bytes = row_ptr_bytes;
-        out_xt->col_ind_bytes = col_ind_bytes;
-        out_xt->values_bytes  = values_bytes;
-    }
-
-    double step_dt = cpu_timer_destroy(&step_timer);
-    time_tracker_log(0, log_dir, "02b_load_plink_pass2_csr", step_dt);
-    return 0;
-}
-
-/* ============================================================================
  * 1B. Build X (N x M) from X^T via RAM-Bounded Sample Strip-Mining
  *     (Eliminates random disk page faults when X is disk-backed)
  * ============================================================================ */
-
 static int build_x_from_xt_stripmined(
-    const CsrMatrix *Xt, const bool use_heap_x,
-    const char *log_dir, CsrMatrix *out_x
+    const LocalCsrMatrix *Xt, const bool use_heap_x,
+    const char *log_dir, LocalCsrMatrix *out_x
 ) {
     memset(out_x, 0, sizeof(*out_x));
 
@@ -477,9 +105,9 @@ static int build_x_from_xt_stripmined(
     }
 
     /* Low-RAM path: Sample strip-mining into unlinked disk-backed mmap files */
-    int fd_rp  = open_unlinked_scratch_fd("x_rowptr");
-    int fd_ci  = open_unlinked_scratch_fd("x_colind");
-    int fd_val = open_unlinked_scratch_fd("x_values");
+    int fd_rp  = open_unlinked_scratch_fd(-1, "x_rowptr", "plink_dual");
+    int fd_ci  = open_unlinked_scratch_fd(-1, "x_colind", "plink_dual");
+    int fd_val = open_unlinked_scratch_fd(-1, "x_values", "plink_dual");
     if (fd_rp < 0 || fd_ci < 0 || fd_val < 0) {
         if (fd_rp  >= 0) close(fd_rp);
         if (fd_ci  >= 0) close(fd_ci);
@@ -668,7 +296,7 @@ static int build_x_from_xt_stripmined(
 static int load_plink_dual_csr(
     const char *prefix, const char *log_dir,
     const int d, double *load_time,
-    CsrMatrix *out_x, CsrMatrix *out_xt
+    LocalCsrMatrix *out_x, LocalCsrMatrix *out_xt
 ) {
     memset(out_x,  0, sizeof(*out_x));
     memset(out_xt, 0, sizeof(*out_xt));
@@ -804,14 +432,14 @@ static int load_plink_dual_csr(
 
     int err = build_xt_from_bed(
         raw_buf, mapped, map_len, N, M, total_nnz_64,
-        use_heap_xt, log_dir, out_xt
+        use_heap_xt, log_dir, out_xt, "plink_dual"
     );
 
     mem_tracker_log(0, log_dir, "02_load_plink_before_munmap");
     munmap(mapped, map_len);
 
     if (err != 0) {
-        csr_free(out_xt);
+        local_csr_free(out_xt);
         cpu_timer_destroy(&timer);
         return err;
     }
@@ -819,8 +447,8 @@ static int load_plink_dual_csr(
     /* --- STEP 5: Build X (N x M) from X^T (heap or sample strip-mined mmap) --- */
     err = build_x_from_xt_stripmined(out_xt, use_heap_x, log_dir, out_x);
     if (err != 0) {
-        csr_free(out_x);
-        csr_free(out_xt);
+        local_csr_free(out_x);
+        local_csr_free(out_xt);
         cpu_timer_destroy(&timer);
         return err;
     }
@@ -880,7 +508,7 @@ static MKL_INT compute_safe_row_tile(
 
 static void block_power_iter_dual_csr(
     const MKL_INT N, const MKL_INT M, const int d,
-    const int n_iter, const CsrMatrix *X, const CsrMatrix *Xt,
+    const int n_iter, const LocalCsrMatrix *X, const LocalCsrMatrix *Xt,
     const char *log_dir, double *U,
     unsigned int random_state
 ) {
@@ -1448,13 +1076,13 @@ int run_naive_seq_dual_csr(
     time_tracker_init(rank, log_dir);
 
     /* 1. Build both X (N x M) and X^T (M x N) with heap or disk-backed mmap */
-    CsrMatrix X, Xt;
+    LocalCsrMatrix X, Xt;
     int err_data = load_plink_dual_csr(read_prefix, log_dir, d, load_data_time, &X, &Xt);
     mem_tracker_log(rank, log_dir, "03_after_load_plink");
 
     if (err_data) {
-        csr_free(&X);
-        csr_free(&Xt);
+        local_csr_free(&X);
+        local_csr_free(&Xt);
         mem_tracker_finish(rank, log_dir, world_size);
         time_tracker_finish(rank, log_dir, world_size);
         return err_data;
@@ -1466,8 +1094,8 @@ int run_naive_seq_dual_csr(
 
     if (N > (MKL_INT)INT32_MAX) {
         fprintf(stderr, "Sample count N=%lld exceeds int32_t limit\n", (long long)N);
-        csr_free(&X);
-        csr_free(&Xt);
+        local_csr_free(&X);
+        local_csr_free(&Xt);
         mem_tracker_finish(rank, log_dir, world_size);
         time_tracker_finish(rank, log_dir, world_size);
         return -4;
@@ -1481,8 +1109,8 @@ int run_naive_seq_dual_csr(
         if (avail_ram > 0 && u_bytes > avail_ram) {
             fprintf(stderr, "U (%zu bytes) exceeds available RAM (%zu bytes)\n",
                     u_bytes, avail_ram);
-            csr_free(&X);
-            csr_free(&Xt);
+            local_csr_free(&X);
+            local_csr_free(&Xt);
             cpu_timer_destroy(&stage_timer);
             mem_tracker_finish(rank, log_dir, world_size);
             time_tracker_finish(rank, log_dir, world_size);
@@ -1493,8 +1121,8 @@ int run_naive_seq_dual_csr(
     double *U = (u_bytes > 0) ? (double *)aligned_alloc_64(u_bytes) : NULL;
     if (u_bytes > 0 && !U) {
         fprintf(stderr, "Failed to allocate U (%zu bytes)\n", u_bytes);
-        csr_free(&X);
-        csr_free(&Xt);
+        local_csr_free(&X);
+        local_csr_free(&Xt);
         cpu_timer_destroy(&stage_timer);
         mem_tracker_finish(rank, log_dir, world_size);
         time_tracker_finish(rank, log_dir, world_size);
@@ -1511,8 +1139,8 @@ int run_naive_seq_dual_csr(
     time_tracker_log(rank, log_dir, "04_block_power_total", *block_power_time);
 
     /* Release both CSR matrices before kNN allocates distance tiles */
-    csr_free(&X);
-    csr_free(&Xt);
+    local_csr_free(&X);
+    local_csr_free(&Xt);
 
     /* 4. Allocate compact int32_t K_nb (N x num_K_nbs) and compute kNN */
     cpu_timer_init(&stage_timer, "Alloc K_nb (int32)");

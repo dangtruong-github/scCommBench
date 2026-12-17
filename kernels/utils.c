@@ -299,3 +299,68 @@ int get_local_node_ranks(void) {
 
     return (local_ranks > 0) ? local_ranks : 1;
 }
+
+void local_csr_free(LocalCsrMatrix *mat) {
+    if (!mat) return;
+    if (mat->is_mmap) {
+        if (mat->row_ptr && mat->row_ptr != MAP_FAILED && mat->row_ptr_bytes > 0) {
+            munmap(mat->row_ptr, mat->row_ptr_bytes);
+        }
+        if (mat->col_ind && mat->col_ind != MAP_FAILED && mat->col_ind_bytes > 0) {
+            munmap(mat->col_ind, mat->col_ind_bytes);
+        }
+        if (mat->values && mat->values != MAP_FAILED && mat->values_bytes > 0) {
+            munmap(mat->values, mat->values_bytes);
+        }
+    } else {
+        free(mat->row_ptr);
+        free(mat->col_ind);
+        free(mat->values);
+    }
+    memset(mat, 0, sizeof(*mat));
+}
+
+const char *get_scratch_dir(void) {
+    const char *dir = getenv("TMPDIR");
+    if (dir && dir[0] != '\0') return dir;
+    dir = getenv("SCRATCH");
+    if (dir && dir[0] != '\0') return dir;
+    return "/tmp";
+}
+
+int write_all_bytes(int fd, const void *buf, size_t total_bytes) {
+    size_t written = 0;
+    const char *ptr = (const char *)buf;
+    while (written < total_bytes) {
+        ssize_t n = write(fd, ptr + written, total_bytes - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        written += (size_t)n;
+    }
+    return 0;
+}
+
+int open_unlinked_scratch_fd(const int rank, const char *tag, const char *prefix) {
+    char tmpl[512];
+    const char *scratch = get_scratch_dir();
+    
+    int n;
+
+    if (rank > 0) {
+        n = snprintf(tmpl, sizeof(tmpl), "%s/%s_r%d_%s_XXXXXX", scratch, prefix, rank, tag);
+    } else {
+        n = snprintf(tmpl, sizeof(tmpl), "%s/%s_%s_XXXXXX", scratch, prefix, tag);
+    }
+        
+    if (n < 0 || (size_t)n >= sizeof(tmpl)) {
+        return -1;
+    }
+    int fd = mkstemp(tmpl);
+    if (fd >= 0) {
+        unlink(tmpl);
+    }
+    return fd;
+}

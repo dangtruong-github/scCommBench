@@ -128,6 +128,15 @@ int run_split_m_bc_dual_csr(
     double *knn_time, double *save_time,
     MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
 );
+int run_naive_seq_tp(
+    const int rank, const int world_size, const int d,
+    const int n_iter, const unsigned int seed,
+    const MKL_INT num_K_nbs, const char *read_prefix,
+    const char *save_path, const char *log_dir,
+    double *load_data_time, double *block_power_time,
+    double *knn_time, double *save_time,
+    MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
+);
 
 // Standard binary max-heap sift-down
 static inline void heapify_down(DistPair *heap, MKL_INT size, MKL_INT idx) {
@@ -221,6 +230,20 @@ static inline size_t get_available_ram_bytes(void) {
     return 4ULL * 1024 * 1024 * 1024; // Conservative 4 GB fallback
 }
 
+static inline int64_t lower_bound_mkl(
+    const MKL_INT *arr, int64_t lo, int64_t hi, MKL_INT target
+) {
+    while (lo < hi) {
+        int64_t mid = lo + ((hi - lo) >> 1);
+        if (arr[mid] < target) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
 void read_proc_mem_kb(long *rss_kb, long *hwm_kb);
 void mem_tracker_log(int rank, const char *folder, const char *stage);
 void mem_tracker_log_iter(int rank, const char *folder, const char *prefix, int iter);
@@ -230,3 +253,21 @@ void time_tracker_log(int rank, const char *log_dir, const char *stage, double e
 void time_tracker_log_iter(int rank, const char *log_dir, const char *stage, int iter, double elapsed_sec);
 void time_tracker_finish(int rank, const char *log_dir, int world_size);
 int get_local_node_ranks(void);
+
+typedef struct {
+    MKL_INT  rows;
+    MKL_INT  cols;
+    MKL_INT  nnz;
+    MKL_INT *row_ptr;       /* length rows + 1 */
+    MKL_INT *col_ind;       /* length max(nnz, 1) */
+    double  *values;        /* length max(nnz, 1) */
+    int      is_mmap;       /* 0 = heap (free), 1 = disk-backed mmap (munmap) */
+    size_t   row_ptr_bytes;
+    size_t   col_ind_bytes;
+    size_t   values_bytes;
+} LocalCsrMatrix;
+
+void local_csr_free(LocalCsrMatrix *mat);
+const char *get_scratch_dir(void);
+int write_all_bytes(int fd, const void *buf, size_t total_bytes);
+int open_unlinked_scratch_fd(const int rank, const char *tag, const char *prefix);
