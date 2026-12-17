@@ -19,7 +19,7 @@
  * across all MPI ranks via distributed Cholesky QR:
  *   G = sum_rank(V_local^T * V_local) = R^T * R,  V_local <- V_local * R^{-1}
  */
-static void orthonormalize_distributed_v(
+void orthonormalize_distributed_v(
     const MKL_INT M_local, const int d,
     double *V, double *Vt_R
 ) {

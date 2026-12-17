@@ -364,3 +364,98 @@ int open_unlinked_scratch_fd(const int rank, const char *tag, const char *prefix
     }
     return fd;
 }
+
+MKL_INT count_bed_row_nnz(
+    const unsigned char *snp_ptr,
+    const MKL_INT full_bytes,
+    const int has_tail,
+    const uint8_t tail_mask
+) {
+    MKL_INT nnz = 0;
+    MKL_INT b   = 0;
+
+#if defined(__GNUC__) || defined(__clang__)
+    for (; full_bytes - b >= 8; b += 8) {
+        uint64_t word;
+        memcpy(&word, snp_ptr + b, sizeof(word));
+        nnz += (MKL_INT)__builtin_popcountll(word & 0xAAAAAAAAAAAAAAAAULL);
+    }
+    for (; b < full_bytes; ++b) {
+        nnz += (MKL_INT)__builtin_popcount((unsigned int)(snp_ptr[b] & 0xAAu));
+    }
+    if (has_tail) {
+        nnz += (MKL_INT)__builtin_popcount((unsigned int)(snp_ptr[full_bytes] & tail_mask));
+    }
+#else
+    static const uint8_t NNZ_LUT[16] = {
+        0, 0, 1, 1, 0, 0, 1, 1,
+        1, 1, 2, 2, 1, 1, 2, 2
+    };
+    for (; b < full_bytes; ++b) {
+        uint8_t byte = snp_ptr[b];
+        nnz += NNZ_LUT[byte & 0x0Fu] + NNZ_LUT[byte >> 4];
+    }
+    if (has_tail) {
+        uint8_t byte = snp_ptr[full_bytes] & tail_mask;
+        nnz += NNZ_LUT[byte & 0x0Fu] + NNZ_LUT[byte >> 4];
+    }
+#endif
+    return nnz;
+}
+
+void decode_bed_row(
+    const unsigned char *snp_ptr,
+    const MKL_INT full_bytes,
+    const int has_tail,
+    const MKL_INT tail_base,
+    const MKL_INT N,
+    MKL_INT *col_ind,
+    double *values,
+    MKL_INT idx
+) {
+    static const double GENO_LUT[4] = {0.0, 0.0, 1.0, 2.0};
+
+    for (MKL_INT b = 0; b < full_bytes; ++b) {
+        uint8_t byte = snp_ptr[b];
+        if ((byte & 0xAAu) == 0) continue; // all 4 genotypes are 0.0
+
+        MKL_INT i  = b * 4;
+        uint8_t b0 = byte & 0x03;
+        uint8_t b1 = (byte >> 2) & 0x03;
+        uint8_t b2 = (byte >> 4) & 0x03;
+        uint8_t b3 = (byte >> 6) & 0x03;
+
+        if (b0 & 0x02) {
+            col_ind[idx] = i;
+            values[idx]  = GENO_LUT[b0];
+            idx++;
+        }
+        if (b1 & 0x02) {
+            col_ind[idx] = i + 1;
+            values[idx]  = GENO_LUT[b1];
+            idx++;
+        }
+        if (b2 & 0x02) {
+            col_ind[idx] = i + 2;
+            values[idx]  = GENO_LUT[b2];
+            idx++;
+        }
+        if (b3 & 0x02) {
+            col_ind[idx] = i + 3;
+            values[idx]  = GENO_LUT[b3];
+            idx++;
+        }
+    }
+
+    if (has_tail) {
+        uint8_t last_byte = snp_ptr[full_bytes];
+        for (MKL_INT i = tail_base; i < N; ++i) {
+            uint8_t bits = (last_byte >> ((i - tail_base) * 2)) & 0x03;
+            if (bits & 0x02) {
+                col_ind[idx] = i;
+                values[idx]  = GENO_LUT[bits];
+                idx++;
+            }
+        }
+    }
+}

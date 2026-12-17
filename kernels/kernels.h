@@ -137,6 +137,42 @@ int run_naive_seq_tp(
     double *knn_time, double *save_time,
     MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
 );
+int run_split_m_tp(
+    const int rank, const int world_size, const int d,
+    const int n_iter, const unsigned int seed,
+    const MKL_INT num_K_nbs, const char *read_prefix,
+    const char *save_path, const char *log_dir,
+    double *load_data_time, double *block_power_time,
+    double *knn_time, double *save_time,
+    MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
+);
+int run_split_m_nnz_tp(
+    const int rank, const int world_size, const int d,
+    const int n_iter, const unsigned int seed,
+    const MKL_INT num_K_nbs, const char *read_prefix,
+    const char *save_path, const char *log_dir,
+    double *load_data_time, double *block_power_time,
+    double *knn_time, double *save_time,
+    MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
+);
+int run_split_n_tp(
+    const int rank, const int world_size, const int d,
+    const int n_iter, const unsigned int seed,
+    const MKL_INT num_K_nbs, const char *read_prefix,
+    const char *save_path, const char *log_dir,
+    double *load_data_time, double *block_power_time,
+    double *knn_time, double *save_time,
+    MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
+);
+int run_split_m_bc_tp(
+    const int rank, const int world_size, const int d,
+    const int n_iter, const unsigned int seed,
+    const MKL_INT num_K_nbs, const char *read_prefix,
+    const char *save_path, const char *log_dir,
+    double *load_data_time, double *block_power_time,
+    double *knn_time, double *save_time,
+    MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
+);
 
 // Standard binary max-heap sift-down
 static inline void heapify_down(DistPair *heap, MKL_INT size, MKL_INT idx) {
@@ -271,3 +307,20 @@ void local_csr_free(LocalCsrMatrix *mat);
 const char *get_scratch_dir(void);
 int write_all_bytes(int fd, const void *buf, size_t total_bytes);
 int open_unlinked_scratch_fd(const int rank, const char *tag, const char *prefix);
+
+MKL_INT count_bed_row_nnz(
+    const unsigned char *snp_slice,
+    const MKL_INT full_bytes,
+    const int has_tail,
+    const uint8_t tail_mask
+);
+void decode_bed_row(
+    const unsigned char *snp_ptr,
+    const MKL_INT full_bytes,
+    const int has_tail,
+    const MKL_INT tail_base,
+    const MKL_INT N,
+    MKL_INT *col_ind,
+    double *values,
+    MKL_INT idx
+);

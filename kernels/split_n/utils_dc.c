@@ -15,36 +15,6 @@
 #include "../kernels.h"
 #include "utils.h"
 
-/**
- * Locally orthonormalizes replicated V (M x d, Row-Major) via Cholesky QR:
- *   G = V^T * V = R^T * R,  V <- V * R^{-1}
- */
-static void orthonormalize_local_v(
-    const MKL_INT M, const int d,
-    double *V, double *Vt_R
-) {
-    if (M <= 0 || d <= 0) return;
-
-    cblas_dgemm(
-        CblasRowMajor, CblasTrans, CblasNoTrans,
-        d, d, M, 1.0, V, d, V, d, 0.0, Vt_R, d
-    );
-
-    lapack_int info = LAPACKE_dpotrf(LAPACK_ROW_MAJOR, 'U', d, Vt_R, d);
-    if (info != 0) {
-        for (int k = 0; k < d; ++k) {
-            Vt_R[(size_t)k * d + k] += 1e-12;
-        }
-        LAPACKE_dpotrf(LAPACK_ROW_MAJOR, 'U', d, Vt_R, d);
-    }
-
-    cblas_dtrsm(
-        CblasRowMajor, CblasRight, CblasUpper,
-        CblasNoTrans, CblasNonUnit,
-        M, d, 1.0, Vt_R, d, V, d
-    );
-}
-
 static MKL_INT compute_safe_row_tile(
     const MKL_INT num_rows, const size_t csr_bytes, const size_t per_rank_ram
 ) {

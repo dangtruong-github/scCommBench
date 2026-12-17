@@ -39,7 +39,7 @@ void get_start_end_4aligned(
  * Locally orthonormalizes replicated V (M x d, Row-Major) via Cholesky QR:
  *   G = V^T * V = R^T * R,  V <- V * R^{-1}
  */
-static void orthonormalize_local_v(
+void orthonormalize_local_v(
     const MKL_INT M, const int d,
     double *V, double *Vt_R
 ) {
