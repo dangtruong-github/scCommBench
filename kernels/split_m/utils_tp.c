@@ -67,6 +67,126 @@
 #else
 #define BPI_TILE_DBGF(rank, t0, iter, fmt, ...) do { } while (0)
 #endif
+static int bpi_get_local_ranks(MPI_Comm comm, int world_size) {
+    int fallback = get_local_node_ranks();
+    if (fallback < 1) fallback = 1;
+
+    char name[MPI_MAX_PROCESSOR_NAME];
+    memset(name, 0, sizeof(name));
+    int name_len = 0;
+    if (MPI_Get_processor_name(name, &name_len) != MPI_SUCCESS) {
+        return fallback;
+    }
+    name[MPI_MAX_PROCESSOR_NAME - 1] = '\0';
+
+    char *all_names = (char *)malloc((size_t)world_size * (size_t)MPI_MAX_PROCESSOR_NAME);
+    if (!all_names) {
+        return fallback;
+    }
+
+    int count = 0;
+    if (MPI_Allgather(name, MPI_MAX_PROCESSOR_NAME, MPI_CHAR,
+                      all_names, MPI_MAX_PROCESSOR_NAME, MPI_CHAR, comm) == MPI_SUCCESS) {
+        for (int r = 0; r < world_size; ++r) {
+            const char *other = all_names + (size_t)r * (size_t)MPI_MAX_PROCESSOR_NAME;
+            if (strncmp(name, other, MPI_MAX_PROCESSOR_NAME) == 0) {
+                ++count;
+            }
+        }
+    }
+    free(all_names);
+
+    return (count > fallback) ? count : fallback;
+}
+
+static void bpi_rebase_tile_row_ptr(
+    const int rank,
+    const char *tag,
+    const MKL_INT *row_ptr,
+    const MKL_INT r0,
+    const MKL_INT r1,
+    const int64_t base_idx,
+    const int64_t cur_start,
+    const int64_t cur_nnz,
+    MKL_INT *tile_row_ptr
+) {
+    const MKL_INT b_rows  = r1 - r0;
+    const int64_t cur_end = (int64_t)row_ptr[r1];
+
+    if (cur_start < base_idx || cur_nnz < 0 || cur_nnz > 2147483647LL) {
+        fprintf(stderr,
+                "[Rank %d] %s invalid tile [%lld,%lld) bounds: base_idx=%lld start=%lld end=%lld nnz=%lld\n",
+                rank, tag, (long long)r0, (long long)r1,
+                (long long)base_idx, (long long)cur_start,
+                (long long)cur_end, (long long)cur_nnz);
+        fflush(stderr);
+        MPI_Abort(MPI_COMM_WORLD, -1);
+    }
+
+    tile_row_ptr[0] = 0;
+    for (MKL_INT i = 0; i < b_rows; ++i) {
+        const int64_t rs = (int64_t)row_ptr[r0 + i];
+        const int64_t re = (int64_t)row_ptr[r0 + i + 1];
+        if (re < rs || rs < cur_start || re > cur_end) {
+            fprintf(stderr,
+                    "[Rank %d] %s corrupt row_ptr at row=%lld in tile [%lld,%lld): "
+                    "rs=%lld re=%lld tile=[%lld,%lld]\n",
+                    rank, tag, (long long)(r0 + i), (long long)r0, (long long)r1,
+                    (long long)rs, (long long)re,
+                    (long long)cur_start, (long long)cur_end);
+            fflush(stderr);
+            MPI_Abort(MPI_COMM_WORLD, -1);
+        }
+        tile_row_ptr[i + 1] = (MKL_INT)(re - cur_start);
+    }
+}
+
+#if DEBUG_POWER_ITER
+static void bpi_check_tile_cols(
+    const int rank,
+    const char *tag,
+    const MKL_INT N,
+    const MKL_INT r0,
+    const MKL_INT r1,
+    const MKL_INT *col_slice,
+    const int64_t cur_nnz
+) {
+    for (int64_t k = 0; k < cur_nnz; ++k) {
+        const MKL_INT c = col_slice[k];
+        if (c < 0 || c >= N) {
+            fprintf(stderr,
+                    "[Rank %d] %s out-of-range col_ind=%lld (N=%lld) at tile [%lld,%lld) offset=%lld\n",
+                    rank, tag, (long long)c, (long long)N,
+                    (long long)r0, (long long)r1, (long long)k);
+            fflush(stderr);
+            MPI_Abort(MPI_COMM_WORLD, -1);
+        }
+    }
+}
+#endif
+
+#ifdef POSIX_MADV_DONTNEED
+static void bpi_advise_dontneed_interior(const void *ptr, const size_t len) {
+    if (!ptr || len == 0) return;
+
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) ps = 4096;
+    const uintptr_t page = (uintptr_t)ps;
+    if ((page & (page - 1u)) != 0) return;
+
+    const uintptr_t addr = (uintptr_t)ptr;
+    if (len > UINTPTR_MAX - addr || addr > UINTPTR_MAX - (page - 1u)) return;
+
+    const uintptr_t end           = addr + len;
+    const uintptr_t aligned_start = (addr + page - 1u) & ~(page - 1u);
+    const uintptr_t aligned_end   = end & ~(page - 1u);
+    if (aligned_end > aligned_start) {
+        advise_mmap_range((const void *)aligned_start,
+                          (size_t)(aligned_end - aligned_start),
+                          POSIX_MADV_DONTNEED);
+    }
+}
+#endif
 
 void block_power_iter_split_m_tp(
     const MKL_INT N, const MKL_INT M_local, const int d,
@@ -78,12 +198,15 @@ void block_power_iter_split_m_tp(
     if (N <= 0 || d <= 0) return;
 
     int rank = 0;
+    int world_size = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &world_size);
+
+    // Count ranks sharing the same physical hostname (collective across all ranks)
+    const int local_ranks = bpi_get_local_ranks(MPI_COMM_WORLD, world_size);
 
 #if DEBUG_POWER_ITER
     const double dbg_t0 = MPI_Wtime();
-    int world_size = 0;
-    MPI_Comm_size(MPI_COMM_WORLD, &world_size);
     BPI_DBGF(rank, dbg_t0, -1,
              "START world_size=%d N=%lld M_local=%lld d=%d n_iter=%d row_ptr=%s",
              world_size, (long long)N, (long long)M_local, d, n_iter,
@@ -125,12 +248,8 @@ void block_power_iter_split_m_tp(
         mem_tracker_log(rank, log_dir, "03b_power_init_V");
         time_tracker_log(rank, log_dir, "03b_power_init_V", dt);
 
-        // Matched with non-empty branch below (originally unmatched here)
-#if DEBUG_POWER_ITER
+        // Matched unconditionally with non-empty branch below
         BPI_BARRIER(rank, dbg_t0, -1, "after_03b_init_V");
-#else
-        MPI_Barrier(MPI_COMM_WORLD);
-#endif
 
         for (int iter = 0; iter < n_iter; ++iter) {
             cpu_timer_init(&iter_timer, "Power Iteration (empty)");
@@ -201,14 +320,16 @@ void block_power_iter_split_m_tp(
 
     const int64_t base_idx  = (int64_t)row_ptr[0];
     const int64_t total_nnz = (int64_t)row_ptr[M_local] - base_idx;
-    const size_t  csr_bytes = ((size_t)M_local + 1) * sizeof(MKL_INT) +
-                              (size_t)total_nnz * (sizeof(MKL_INT) + sizeof(double));
-
-    if (total_nnz < 0 || base_idx < 0) {
-        BPI_DBGF(rank, dbg_t0, -1,
-                 "WARNING: suspicious CSR bounds base_idx=%lld row_ptr[M_local]=%lld total_nnz=%lld",
-                 (long long)base_idx, (long long)row_ptr[M_local], (long long)total_nnz);
+    if (base_idx < 0 || total_nnz < 0) {
+        fprintf(stderr,
+                "[Rank %d] Invalid CSR bounds base_idx=%lld row_ptr[M_local]=%lld total_nnz=%lld\n",
+                rank, (long long)base_idx, (long long)row_ptr[M_local], (long long)total_nnz);
+        fflush(stderr);
+        MPI_Abort(MPI_COMM_WORLD, -1);
     }
+
+    const size_t csr_bytes = ((size_t)M_local + 1) * sizeof(MKL_INT) +
+                             (size_t)total_nnz * (sizeof(MKL_INT) + sizeof(double));
 
     // Advise OS page cache for sequential streaming over mmap-backed CSR arrays
 #ifdef POSIX_MADV_SEQUENTIAL
@@ -219,11 +340,11 @@ void block_power_iter_split_m_tp(
     }
 #endif
 
-    // Switch to row-tiled zero-copy CSR streaming if local CSR exceeds per-rank RAM budget
-    const int     local_ranks = get_local_node_ranks();
+    // Switch to row-tiled zero-copy CSR streaming if CSR exceeds per-rank RAM budget or LP64 nnz limit
     const size_t  avail_ram   = get_available_ram_bytes();
     const size_t  ram_budget  = (avail_ram / (size_t)local_ranks) / 2;
-    const bool    out_of_core = (avail_ram > 0) && (csr_bytes > ram_budget);
+    const bool    out_of_core = ((avail_ram > 0) && (csr_bytes > ram_budget)) ||
+                                (total_nnz > 2147483647LL);
     const MKL_INT row_tile    = out_of_core ? ((M_local < 32768) ? M_local : 32768) : M_local;
 
     BPI_DBGF(rank, dbg_t0, -1,
@@ -236,25 +357,50 @@ void block_power_iter_split_m_tp(
     memset(&descr, 0, sizeof(descr));
     descr.type = SPARSE_MATRIX_TYPE_GENERAL;
 
+    // Reusable zero-based row_ptr scratch buffer for out-of-core tiles
+    MKL_INT *tile_row_ptr = NULL;
+    if (out_of_core) {
+        tile_row_ptr = (MKL_INT *)aligned_alloc_64(((size_t)row_tile + 1) * sizeof(MKL_INT));
+        if (!tile_row_ptr) {
+            fprintf(stderr, "[Rank %d] Failed to allocate tile_row_ptr (%zu bytes)\n",
+                    rank, ((size_t)row_tile + 1) * sizeof(MKL_INT));
+            fflush(stderr);
+            MPI_Abort(MPI_COMM_WORLD, -1);
+        }
+    }
+
     // Single MKL handle for X^T (M_local x N) when CSR fits in page cache
     sparse_matrix_t Xt_handle = NULL;
-    if (!out_of_core) {
-#ifdef POSIX_MADV_WILLNEED
-        if (total_nnz > 0) {
-            BPI_DBG(rank, dbg_t0, -1, "Init ENTER POSIX_MADV_WILLNEED (in-core)");
-            advise_mmap_range(col_ind + base_idx, (size_t)total_nnz * sizeof(MKL_INT), POSIX_MADV_WILLNEED);
-            advise_mmap_range(values + base_idx,  (size_t)total_nnz * sizeof(double),  POSIX_MADV_WILLNEED);
-            BPI_DBG(rank, dbg_t0, -1, "Init EXIT  POSIX_MADV_WILLNEED (in-core)");
+    MKL_INT *incore_row_ptr_rebased = NULL;
+    if (!out_of_core && total_nnz > 0) {
+        const MKL_INT *rp_use = row_ptr;
+        if (base_idx != 0) {
+            incore_row_ptr_rebased = (MKL_INT *)aligned_alloc_64(((size_t)M_local + 1) * sizeof(MKL_INT));
+            if (!incore_row_ptr_rebased) {
+                fprintf(stderr, "[Rank %d] Failed to allocate incore_row_ptr_rebased (%zu bytes)\n",
+                        rank, ((size_t)M_local + 1) * sizeof(MKL_INT));
+                fflush(stderr);
+                MPI_Abort(MPI_COMM_WORLD, -1);
+            }
+            bpi_rebase_tile_row_ptr(rank, "init_incore", row_ptr, 0, M_local,
+                                    base_idx, base_idx, total_nnz,
+                                    incore_row_ptr_rebased);
+            rp_use = incore_row_ptr_rebased;
         }
+#ifdef POSIX_MADV_WILLNEED
+        BPI_DBG(rank, dbg_t0, -1, "Init ENTER POSIX_MADV_WILLNEED (in-core)");
+        advise_mmap_range(col_ind + base_idx, (size_t)total_nnz * sizeof(MKL_INT), POSIX_MADV_WILLNEED);
+        advise_mmap_range(values + base_idx,  (size_t)total_nnz * sizeof(double),  POSIX_MADV_WILLNEED);
+        BPI_DBG(rank, dbg_t0, -1, "Init EXIT  POSIX_MADV_WILLNEED (in-core)");
 #endif
         sparse_status_t st_create = mkl_sparse_d_create_csr(
             &Xt_handle,
             SPARSE_INDEX_BASE_ZERO,
             M_local, N,
-            (MKL_INT *)row_ptr,
-            (MKL_INT *)(row_ptr + 1),
-            (MKL_INT *)col_ind,
-            (double *)values
+            (MKL_INT *)rp_use,
+            (MKL_INT *)(rp_use + 1),
+            (MKL_INT *)(col_ind + base_idx),
+            (double *)(values + base_idx)
         );
         BPI_CHECK_MKL(rank, dbg_t0, -1, st_create, "init mkl_sparse_d_create_csr(Xt_handle)");
     }
@@ -297,7 +443,7 @@ void block_power_iter_split_m_tp(
     mem_tracker_log(rank, log_dir, "03b_power_init_V");
     time_tracker_log(rank, log_dir, "03b_power_init_V", dt);
 
-    // Matched with empty branch above (only active when DEBUG_POWER_ITER=1)
+    // Matched unconditionally with empty branch above
     BPI_BARRIER(rank, dbg_t0, -1, "after_03b_init_V");
 
     for (int iter = 0; iter < n_iter; ++iter) {
@@ -308,34 +454,32 @@ void block_power_iter_split_m_tp(
         cpu_timer_init(&timer, "Step 1a: Local Forward SpMM");
         BPI_DBGF(rank, dbg_t0, iter, "ENTER 04a forward SpMM (out_of_core=%d)", (int)out_of_core);
         if (!out_of_core) {
-            sparse_status_t st_mm = mkl_sparse_d_mm(
-                SPARSE_OPERATION_TRANSPOSE, 1.0, Xt_handle, descr,
-                SPARSE_LAYOUT_ROW_MAJOR, V, d, d, 0.0, U, d
-            );
-            BPI_CHECK_MKL(rank, dbg_t0, iter, st_mm, "04a mkl_sparse_d_mm(in-core)");
+            if (total_nnz == 0) {
+                memset(U, 0, (size_t)N * (size_t)d * sizeof(double));
+            } else if (Xt_handle) {
+                sparse_status_t st_mm = mkl_sparse_d_mm(
+                    SPARSE_OPERATION_TRANSPOSE, 1.0, Xt_handle, descr,
+                    SPARSE_LAYOUT_ROW_MAJOR, V, d, d, 0.0, U, d
+                );
+                BPI_CHECK_MKL(rank, dbg_t0, iter, st_mm, "04a mkl_sparse_d_mm(in-core)");
+            }
         } else {
             for (MKL_INT r0 = 0; r0 < M_local; r0 += row_tile) {
-                MKL_INT r1        = (r0 + row_tile < M_local) ? (r0 + row_tile) : M_local;
-                MKL_INT b_rows    = r1 - r0;
-                int64_t cur_start = (int64_t)row_ptr[r0];
-                int64_t cur_nnz   = (int64_t)row_ptr[r1] - cur_start;
+                const MKL_INT r1        = (r0 + row_tile < M_local) ? (r0 + row_tile) : M_local;
+                const MKL_INT b_rows    = r1 - r0;
+                const int64_t cur_start = (int64_t)row_ptr[r0];
+                const int64_t cur_nnz   = (int64_t)row_ptr[r1] - cur_start;
 
                 BPI_TILE_DBGF(rank, dbg_t0, iter,
                               "04a tile [%lld,%lld) b_rows=%lld start=%lld nnz=%lld ENTER",
                               (long long)r0, (long long)r1, (long long)b_rows,
                               (long long)cur_start, (long long)cur_nnz);
-                if (cur_nnz < 0 || cur_start < base_idx) {
-                    BPI_DBGF(rank, dbg_t0, iter,
-                             "ERROR 04a tile [%lld,%lld) invalid start=%lld nnz=%lld",
-                             (long long)r0, (long long)r1,
-                             (long long)cur_start, (long long)cur_nnz);
-                }
 
 #ifdef POSIX_MADV_WILLNEED
                 if (r1 < M_local) {
-                    MKL_INT r2         = (r1 + row_tile < M_local) ? (r1 + row_tile) : M_local;
-                    int64_t next_start = (int64_t)row_ptr[r1];
-                    int64_t next_nnz   = (int64_t)row_ptr[r2] - next_start;
+                    const MKL_INT r2         = (r1 + row_tile < M_local) ? (r1 + row_tile) : M_local;
+                    const int64_t next_start = (int64_t)row_ptr[r1];
+                    const int64_t next_nnz   = (int64_t)row_ptr[r2] - next_start;
                     if (next_nnz > 0) {
                         BPI_TILE_DBGF(rank, dbg_t0, iter,
                                       "04a tile [%lld,%lld) WILLNEED next [%lld,%lld) nnz=%lld",
@@ -346,18 +490,36 @@ void block_power_iter_split_m_tp(
                     }
                 }
 #endif
+                if (cur_nnz == 0) {
+                    if (r0 == 0) {
+                        memset(U, 0, (size_t)N * (size_t)d * sizeof(double));
+                    }
+                    BPI_TILE_DBGF(rank, dbg_t0, iter,
+                                  "04a tile [%lld,%lld) EMPTY skip",
+                                  (long long)r0, (long long)r1);
+                    continue;
+                }
+
+                bpi_rebase_tile_row_ptr(rank, "04a", row_ptr, r0, r1,
+                                        base_idx, cur_start, cur_nnz, tile_row_ptr);
+#if DEBUG_POWER_ITER
+                if (iter == 0) {
+                    bpi_check_tile_cols(rank, "04a", N, r0, r1, col_ind + cur_start, cur_nnz);
+                }
+#endif
+
                 sparse_matrix_t tile_Xt = NULL;
                 sparse_status_t st_create = mkl_sparse_d_create_csr(
                     &tile_Xt, SPARSE_INDEX_BASE_ZERO,
                     b_rows, N,
-                    (MKL_INT *)(row_ptr + r0),
-                    (MKL_INT *)(row_ptr + r0 + 1),
-                    (MKL_INT *)col_ind,
-                    (double *)values
+                    tile_row_ptr,
+                    tile_row_ptr + 1,
+                    (MKL_INT *)(col_ind + cur_start),
+                    (double *)(values + cur_start)
                 );
                 BPI_CHECK_MKL(rank, dbg_t0, iter, st_create, "04a tile create_csr");
 
-                double beta = (r0 == 0) ? 0.0 : 1.0;
+                const double beta = (r0 == 0) ? 0.0 : 1.0;
                 if (st_create == SPARSE_STATUS_SUCCESS) {
                     sparse_status_t st_mm = mkl_sparse_d_mm(
                         SPARSE_OPERATION_TRANSPOSE, 1.0, tile_Xt, descr,
@@ -370,13 +532,11 @@ void block_power_iter_split_m_tp(
                 }
 
 #ifdef POSIX_MADV_DONTNEED
-                if (cur_nnz > 0) {
-                    BPI_TILE_DBGF(rank, dbg_t0, iter,
-                                  "04a tile [%lld,%lld) DONTNEED nnz=%lld",
-                                  (long long)r0, (long long)r1, (long long)cur_nnz);
-                    advise_mmap_range(col_ind + cur_start, (size_t)cur_nnz * sizeof(MKL_INT), POSIX_MADV_DONTNEED);
-                    advise_mmap_range(values + cur_start,  (size_t)cur_nnz * sizeof(double),  POSIX_MADV_DONTNEED);
-                }
+                BPI_TILE_DBGF(rank, dbg_t0, iter,
+                              "04a tile [%lld,%lld) DONTNEED nnz=%lld",
+                              (long long)r0, (long long)r1, (long long)cur_nnz);
+                bpi_advise_dontneed_interior(col_ind + cur_start, (size_t)cur_nnz * sizeof(MKL_INT));
+                bpi_advise_dontneed_interior(values + cur_start,  (size_t)cur_nnz * sizeof(double));
 #endif
                 BPI_TILE_DBGF(rank, dbg_t0, iter,
                               "04a tile [%lld,%lld) EXIT",
@@ -403,34 +563,32 @@ void block_power_iter_split_m_tp(
         cpu_timer_init(&timer, "Step 2: Local Backward SpMM");
         BPI_DBGF(rank, dbg_t0, iter, "ENTER 04c backward SpMM (out_of_core=%d)", (int)out_of_core);
         if (!out_of_core) {
-            sparse_status_t st_mm = mkl_sparse_d_mm(
-                SPARSE_OPERATION_NON_TRANSPOSE, 1.0, Xt_handle, descr,
-                SPARSE_LAYOUT_ROW_MAJOR, U, d, d, 0.0, V, d
-            );
-            BPI_CHECK_MKL(rank, dbg_t0, iter, st_mm, "04c mkl_sparse_d_mm(in-core)");
+            if (total_nnz == 0) {
+                memset(V, 0, v_elems * sizeof(double));
+            } else if (Xt_handle) {
+                sparse_status_t st_mm = mkl_sparse_d_mm(
+                    SPARSE_OPERATION_NON_TRANSPOSE, 1.0, Xt_handle, descr,
+                    SPARSE_LAYOUT_ROW_MAJOR, U, d, d, 0.0, V, d
+                );
+                BPI_CHECK_MKL(rank, dbg_t0, iter, st_mm, "04c mkl_sparse_d_mm(in-core)");
+            }
         } else {
             for (MKL_INT r0 = 0; r0 < M_local; r0 += row_tile) {
-                MKL_INT r1        = (r0 + row_tile < M_local) ? (r0 + row_tile) : M_local;
-                MKL_INT b_rows    = r1 - r0;
-                int64_t cur_start = (int64_t)row_ptr[r0];
-                int64_t cur_nnz   = (int64_t)row_ptr[r1] - cur_start;
+                const MKL_INT r1        = (r0 + row_tile < M_local) ? (r0 + row_tile) : M_local;
+                const MKL_INT b_rows    = r1 - r0;
+                const int64_t cur_start = (int64_t)row_ptr[r0];
+                const int64_t cur_nnz   = (int64_t)row_ptr[r1] - cur_start;
 
                 BPI_TILE_DBGF(rank, dbg_t0, iter,
                               "04c tile [%lld,%lld) b_rows=%lld start=%lld nnz=%lld ENTER",
                               (long long)r0, (long long)r1, (long long)b_rows,
                               (long long)cur_start, (long long)cur_nnz);
-                if (cur_nnz < 0 || cur_start < base_idx) {
-                    BPI_DBGF(rank, dbg_t0, iter,
-                             "ERROR 04c tile [%lld,%lld) invalid start=%lld nnz=%lld",
-                             (long long)r0, (long long)r1,
-                             (long long)cur_start, (long long)cur_nnz);
-                }
 
 #ifdef POSIX_MADV_WILLNEED
                 if (r1 < M_local) {
-                    MKL_INT r2         = (r1 + row_tile < M_local) ? (r1 + row_tile) : M_local;
-                    int64_t next_start = (int64_t)row_ptr[r1];
-                    int64_t next_nnz   = (int64_t)row_ptr[r2] - next_start;
+                    const MKL_INT r2         = (r1 + row_tile < M_local) ? (r1 + row_tile) : M_local;
+                    const int64_t next_start = (int64_t)row_ptr[r1];
+                    const int64_t next_nnz   = (int64_t)row_ptr[r2] - next_start;
                     if (next_nnz > 0) {
                         BPI_TILE_DBGF(rank, dbg_t0, iter,
                                       "04c tile [%lld,%lld) WILLNEED next [%lld,%lld) nnz=%lld",
@@ -441,6 +599,17 @@ void block_power_iter_split_m_tp(
                     }
                 }
 #endif
+                if (cur_nnz == 0) {
+                    memset(V + (size_t)r0 * (size_t)d, 0, (size_t)b_rows * (size_t)d * sizeof(double));
+                    BPI_TILE_DBGF(rank, dbg_t0, iter,
+                                  "04c tile [%lld,%lld) EMPTY zeroed",
+                                  (long long)r0, (long long)r1);
+                    continue;
+                }
+
+                bpi_rebase_tile_row_ptr(rank, "04c", row_ptr, r0, r1,
+                                        base_idx, cur_start, cur_nnz, tile_row_ptr);
+
                 BPI_TILE_DBGF(rank, dbg_t0, iter,
                               "04c tile [%lld,%lld) ENTER create_csr",
                               (long long)r0, (long long)r1);
@@ -448,10 +617,10 @@ void block_power_iter_split_m_tp(
                 sparse_status_t st_create = mkl_sparse_d_create_csr(
                     &tile_Xt, SPARSE_INDEX_BASE_ZERO,
                     b_rows, N,
-                    (MKL_INT *)(row_ptr + r0),
-                    (MKL_INT *)(row_ptr + r0 + 1),
-                    (MKL_INT *)col_ind,
-                    (double *)values
+                    tile_row_ptr,
+                    tile_row_ptr + 1,
+                    (MKL_INT *)(col_ind + cur_start),
+                    (double *)(values + cur_start)
                 );
                 BPI_CHECK_MKL(rank, dbg_t0, iter, st_create, "04c tile create_csr");
 
@@ -474,13 +643,11 @@ void block_power_iter_split_m_tp(
                 }
 
 #ifdef POSIX_MADV_DONTNEED
-                if (cur_nnz > 0) {
-                    BPI_TILE_DBGF(rank, dbg_t0, iter,
-                                  "04c tile [%lld,%lld) DONTNEED nnz=%lld",
-                                  (long long)r0, (long long)r1, (long long)cur_nnz);
-                    advise_mmap_range(col_ind + cur_start, (size_t)cur_nnz * sizeof(MKL_INT), POSIX_MADV_DONTNEED);
-                    advise_mmap_range(values + cur_start,  (size_t)cur_nnz * sizeof(double),  POSIX_MADV_DONTNEED);
-                }
+                BPI_TILE_DBGF(rank, dbg_t0, iter,
+                              "04c tile [%lld,%lld) DONTNEED nnz=%lld",
+                              (long long)r0, (long long)r1, (long long)cur_nnz);
+                bpi_advise_dontneed_interior(col_ind + cur_start, (size_t)cur_nnz * sizeof(MKL_INT));
+                bpi_advise_dontneed_interior(values + cur_start,  (size_t)cur_nnz * sizeof(double));
 #endif
                 BPI_TILE_DBGF(rank, dbg_t0, iter,
                               "04c tile [%lld,%lld) EXIT",
@@ -514,35 +681,63 @@ void block_power_iter_split_m_tp(
     cpu_timer_init(&timer, "Step 5a: Local Rayleigh-Ritz SpMM");
     BPI_DBGF(rank, dbg_t0, -1, "ENTER 04e rayleigh_ritz SpMM (out_of_core=%d)", (int)out_of_core);
     if (!out_of_core) {
-        sparse_status_t st_mm = mkl_sparse_d_mm(
-            SPARSE_OPERATION_TRANSPOSE, 1.0, Xt_handle, descr,
-            SPARSE_LAYOUT_ROW_MAJOR, V, d, d, 0.0, U, d
-        );
-        BPI_CHECK_MKL(rank, dbg_t0, -1, st_mm, "04e mkl_sparse_d_mm(in-core)");
+        if (total_nnz == 0) {
+            memset(U, 0, (size_t)N * (size_t)d * sizeof(double));
+        } else if (Xt_handle) {
+            sparse_status_t st_mm = mkl_sparse_d_mm(
+                SPARSE_OPERATION_TRANSPOSE, 1.0, Xt_handle, descr,
+                SPARSE_LAYOUT_ROW_MAJOR, V, d, d, 0.0, U, d
+            );
+            BPI_CHECK_MKL(rank, dbg_t0, -1, st_mm, "04e mkl_sparse_d_mm(in-core)");
+        }
     } else {
         for (MKL_INT r0 = 0; r0 < M_local; r0 += row_tile) {
-            MKL_INT r1        = (r0 + row_tile < M_local) ? (r0 + row_tile) : M_local;
-            MKL_INT b_rows    = r1 - r0;
-            int64_t cur_start = (int64_t)row_ptr[r0];
-            int64_t cur_nnz   = (int64_t)row_ptr[r1] - cur_start;
+            const MKL_INT r1        = (r0 + row_tile < M_local) ? (r0 + row_tile) : M_local;
+            const MKL_INT b_rows    = r1 - r0;
+            const int64_t cur_start = (int64_t)row_ptr[r0];
+            const int64_t cur_nnz   = (int64_t)row_ptr[r1] - cur_start;
 
             BPI_TILE_DBGF(rank, dbg_t0, -1,
                           "04e tile [%lld,%lld) b_rows=%lld start=%lld nnz=%lld ENTER",
                           (long long)r0, (long long)r1, (long long)b_rows,
                           (long long)cur_start, (long long)cur_nnz);
 
+#ifdef POSIX_MADV_WILLNEED
+            if (r1 < M_local) {
+                const MKL_INT r2         = (r1 + row_tile < M_local) ? (r1 + row_tile) : M_local;
+                const int64_t next_start = (int64_t)row_ptr[r1];
+                const int64_t next_nnz   = (int64_t)row_ptr[r2] - next_start;
+                if (next_nnz > 0) {
+                    advise_mmap_range(col_ind + next_start, (size_t)next_nnz * sizeof(MKL_INT), POSIX_MADV_WILLNEED);
+                    advise_mmap_range(values + next_start,  (size_t)next_nnz * sizeof(double),  POSIX_MADV_WILLNEED);
+                }
+            }
+#endif
+            if (cur_nnz == 0) {
+                if (r0 == 0) {
+                    memset(U, 0, (size_t)N * (size_t)d * sizeof(double));
+                }
+                BPI_TILE_DBGF(rank, dbg_t0, -1,
+                              "04e tile [%lld,%lld) EMPTY skip",
+                              (long long)r0, (long long)r1);
+                continue;
+            }
+
+            bpi_rebase_tile_row_ptr(rank, "04e", row_ptr, r0, r1,
+                                    base_idx, cur_start, cur_nnz, tile_row_ptr);
+
             sparse_matrix_t tile_Xt = NULL;
             sparse_status_t st_create = mkl_sparse_d_create_csr(
                 &tile_Xt, SPARSE_INDEX_BASE_ZERO,
                 b_rows, N,
-                (MKL_INT *)(row_ptr + r0),
-                (MKL_INT *)(row_ptr + r0 + 1),
-                (MKL_INT *)col_ind,
-                (double *)values
+                tile_row_ptr,
+                tile_row_ptr + 1,
+                (MKL_INT *)(col_ind + cur_start),
+                (double *)(values + cur_start)
             );
             BPI_CHECK_MKL(rank, dbg_t0, -1, st_create, "04e tile create_csr");
 
-            double beta = (r0 == 0) ? 0.0 : 1.0;
+            const double beta = (r0 == 0) ? 0.0 : 1.0;
             if (st_create == SPARSE_STATUS_SUCCESS) {
                 sparse_status_t st_mm = mkl_sparse_d_mm(
                     SPARSE_OPERATION_TRANSPOSE, 1.0, tile_Xt, descr,
@@ -554,6 +749,10 @@ void block_power_iter_split_m_tp(
                 BPI_CHECK_MKL(rank, dbg_t0, -1, st_destroy, "04e tile destroy");
             }
 
+#ifdef POSIX_MADV_DONTNEED
+            bpi_advise_dontneed_interior(col_ind + cur_start, (size_t)cur_nnz * sizeof(MKL_INT));
+            bpi_advise_dontneed_interior(values + cur_start,  (size_t)cur_nnz * sizeof(double));
+#endif
             BPI_TILE_DBGF(rank, dbg_t0, -1,
                           "04e tile [%lld,%lld) EXIT",
                           (long long)r0, (long long)r1);
@@ -577,6 +776,12 @@ void block_power_iter_split_m_tp(
 
     if (Xt_handle) {
         mkl_sparse_destroy(Xt_handle);
+    }
+    if (incore_row_ptr_rebased) {
+        mkl_free(incore_row_ptr_rebased);
+    }
+    if (tile_row_ptr) {
+        mkl_free(tile_row_ptr);
     }
 
 #ifdef POSIX_MADV_DONTNEED
