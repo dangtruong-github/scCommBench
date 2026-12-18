@@ -164,6 +164,15 @@ int run_split_n_tp(
     double *knn_time, double *save_time,
     MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
 );
+int run_split_nm_tp(
+    const int rank, const int world_size, const int d,
+    const int n_iter, const unsigned int seed,
+    const MKL_INT num_K_nbs, const char *read_prefix,
+    const char *save_path, const char *log_dir,
+    double *load_data_time, double *block_power_time,
+    double *knn_time, double *save_time,
+    MKL_INT *N_glob_out, MKL_INT *M_glob_out, MKL_INT *nnz_out
+);
 int run_split_m_bc_tp(
     const int rank, const int world_size, const int d,
     const int n_iter, const unsigned int seed,

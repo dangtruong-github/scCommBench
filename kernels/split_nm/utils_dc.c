@@ -15,43 +15,6 @@
 #include "../kernels.h"
 #include "utils.h"
 
-/**
- * Globally orthonormalizes column-partitioned V_local (M_local x d, Row-Major)
- * across row_comm (size P_c) via distributed Cholesky QR:
- *   G = sum_{row_comm}(V_local^T * V_local) = R^T * R,  V_local <- V_local * R^{-1}
- */
-static void orthonormalize_v_2d(
-    const MKL_INT M_local, const int d,
-    double *V_local, double *Vt_R, MPI_Comm row_comm
-) {
-    if (M_local > 0) {
-        cblas_dgemm(
-            CblasRowMajor, CblasTrans, CblasNoTrans,
-            d, d, M_local, 1.0, V_local, d, V_local, d, 0.0, Vt_R, d
-        );
-    } else {
-        memset(Vt_R, 0, (size_t)d * (size_t)d * sizeof(double));
-    }
-
-    MPI_Allreduce(MPI_IN_PLACE, Vt_R, d * d, MPI_DOUBLE, MPI_SUM, row_comm);
-
-    lapack_int info = LAPACKE_dpotrf(LAPACK_ROW_MAJOR, 'U', d, Vt_R, d);
-    if (info != 0) {
-        for (int k = 0; k < d; ++k) {
-            Vt_R[(size_t)k * d + k] += 1e-12;
-        }
-        LAPACKE_dpotrf(LAPACK_ROW_MAJOR, 'U', d, Vt_R, d);
-    }
-
-    if (M_local > 0) {
-        cblas_dtrsm(
-            CblasRowMajor, CblasRight, CblasUpper,
-            CblasNoTrans, CblasNonUnit,
-            M_local, d, 1.0, Vt_R, d, V_local, d
-        );
-    }
-}
-
 static MKL_INT compute_safe_row_tile(
     const MKL_INT num_rows, const size_t csr_bytes, const size_t per_rank_ram
 ) {

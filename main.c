@@ -34,6 +34,7 @@ static const ModeEntry MODE_MAP[] = {
     { "split_m_tp",   "split M transposed version",    run_split_m_tp   },  
     { "naive_seq_tp",   "naive transposed sequential version",    run_naive_seq_tp   }, 
     { "split_n_tp",              "split N transposed version",                      run_split_n_tp              }, 
+    { "split_nm_tp",             "split NM 2D grid transposed version",             run_split_nm_tp },
     { "split_m_nnz_tp",   "split M by nnz transposed version",    run_split_m_nnz_tp   },  
     { "split_m_bc_tp",   "split M interleaved transposed version",    run_split_m_bc_tp   },  
 };

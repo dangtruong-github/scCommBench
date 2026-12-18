@@ -3,11 +3,13 @@
 #include "../kernels.h"
 #include "utils.h"
 
+#include <errno.h>
+
 /**
  * Selects P_r x P_c = world_size minimizing (N / P_r + M / P_c)
  * to balance row and column AllReduce communication volumes.
  */
-static void choose_2d_grid_dims(
+void choose_2d_grid_dims(
     const int world_size, const MKL_INT N, const MKL_INT M,
     int *out_Pr, int *out_Pc
 ) {
@@ -96,7 +98,7 @@ void get_row_range_4aligned(
  * across row_comm (size P_c) via distributed Cholesky QR:
  *   G = sum_{row_comm}(V_local^T * V_local) = R^T * R,  V_local <- V_local * R^{-1}
  */
-static void orthonormalize_v_2d(
+void orthonormalize_v_2d(
     const MKL_INT M_local, const int d,
     double *V_local, double *Vt_R, MPI_Comm row_comm
 ) {
@@ -729,7 +731,6 @@ void get_contiguous_range(
     *end   = *start + base + ((MKL_INT)part_id < rem ? 1 : 0);
 }
 
-
 int save_dist_mat_bin_split_nm(
     const char *file_path, const char *log_dir,
     const MKL_INT N, const MKL_INT global_sub_start,
@@ -781,7 +782,7 @@ int save_dist_mat_bin_split_nm(
 
     // 2. Each rank writes its disjoint [global_sub_start, global_sub_start + N_sub) slice
     cpu_timer_init(&step_timer, "Save Convert pwrite");
-    const size_t total_elements = (N_sub > 0) ? ((size_t)N_sub * (size_t)num_K_nbs) : 0;
+    const size_t total_elements = (N_sub > 0 && num_K_nbs > 0) ? ((size_t)N_sub * (size_t)num_K_nbs) : 0;
     if (total_elements > 0) {
         const size_t total_bytes  = total_elements * sizeof(int32_t);
         const int    local_ranks  = get_local_node_ranks();
@@ -821,6 +822,7 @@ int save_dist_mat_bin_split_nm(
                 total_bytes - bytes_written,
                 target_offset + (off_t)bytes_written
             );
+            if (ret < 0 && errno == EINTR) continue;
             if (ret <= 0) {
                 fprintf(stderr, "Rank %d error writing payload at offset %lld\n", rank, (long long)target_offset);
                 close(fd);

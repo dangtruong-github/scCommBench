@@ -11,6 +11,10 @@ typedef struct {
     MPI_Comm col_comm; // P_r ranks sharing the same SNP columns
 } Grid2D;
 
+void choose_2d_grid_dims(
+    const int world_size, const MKL_INT N, const MKL_INT M,
+    int *out_Pr, int *out_Pc
+);
 void init_2d_grid(
     const int rank, const int world_size,
     const MKL_INT N, const MKL_INT M,
@@ -25,8 +29,20 @@ void get_contiguous_range(
     const MKL_INT total, const int part_id, const int num_parts,
     MKL_INT *start, MKL_INT *end
 );
+void orthonormalize_v_2d(
+    const MKL_INT M_local, const int d,
+    double *V_local, double *Vt_R, MPI_Comm row_comm
+);
 
 void block_power_iter_split_nm(
+    const MKL_INT N_local, const MKL_INT M_local, const int d,
+    const int n_iter, const MKL_INT *row_ptr,
+    const MKL_INT *col_ind, const double *values,
+    const char *log_dir, double *U_local,
+    const int col_id, MPI_Comm row_comm,
+    MPI_Comm col_comm, unsigned int random_state
+);
+void block_power_iter_split_nm_tp(
     const MKL_INT N_local, const MKL_INT M_local, const int d,
     const int n_iter, const MKL_INT *row_ptr,
     const MKL_INT *col_ind, const double *values,
