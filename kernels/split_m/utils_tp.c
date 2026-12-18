@@ -14,10 +14,60 @@
 #include "../kernels.h"
 #include "utils.h"
 
-/**
- * Block Power Iteration (Subspace Iteration) for Sparse Matrix X^T (M_local x N) in CSR format.
- * Compatible with read-only (PROT_READ) and out-of-core mmap-backed CSR arrays.
- */
+#ifndef DEBUG_POWER_ITER
+#define DEBUG_POWER_ITER 1
+#endif
+
+// Set to 0 if per-tile logs are too noisy (errors/non-zero statuses still print)
+#ifndef DEBUG_POWER_ITER_TILES
+#define DEBUG_POWER_ITER_TILES 1
+#endif
+
+#if DEBUG_POWER_ITER
+#define BPI_DBG(rank, t0, iter, msg)                                           \
+    do {                                                                       \
+        fprintf(stderr, "[t=%8.3fs][Rank %d][iter %d] %s\n",                   \
+                MPI_Wtime() - (t0), (rank), (iter), (msg));                    \
+        fflush(stderr);                                                        \
+    } while (0)
+
+#define BPI_DBGF(rank, t0, iter, fmt, ...)                                     \
+    do {                                                                       \
+        fprintf(stderr, "[t=%8.3fs][Rank %d][iter %d] " fmt "\n",              \
+                MPI_Wtime() - (t0), (rank), (iter), __VA_ARGS__);              \
+        fflush(stderr);                                                        \
+    } while (0)
+
+#define BPI_BARRIER(rank, t0, iter, tag)                                       \
+    do {                                                                       \
+        BPI_DBGF((rank), (t0), (iter), "ENTER barrier <%s>", (tag));           \
+        MPI_Barrier(MPI_COMM_WORLD);                                           \
+        BPI_DBGF((rank), (t0), (iter), "EXIT  barrier <%s>", (tag));           \
+    } while (0)
+
+#define BPI_CHECK_MKL(rank, t0, iter, status, label)                           \
+    do {                                                                       \
+        if ((status) != SPARSE_STATUS_SUCCESS) {                               \
+            fprintf(stderr,                                                    \
+                    "[t=%8.3fs][Rank %d][iter %d] MKL ERROR in %s: status=%d\n",\
+                    MPI_Wtime() - (t0), (rank), (iter), (label), (int)(status));\
+            fflush(stderr);                                                    \
+        }                                                                      \
+    } while (0)
+#else
+#define BPI_DBG(rank, t0, iter, msg)                do { } while (0)
+#define BPI_DBGF(rank, t0, iter, fmt, ...)          do { } while (0)
+#define BPI_BARRIER(rank, t0, iter, tag)            do { } while (0)
+#define BPI_CHECK_MKL(rank, t0, iter, status, label) do { (void)(status); } while (0)
+#endif
+
+#if DEBUG_POWER_ITER && DEBUG_POWER_ITER_TILES
+#define BPI_TILE_DBGF(rank, t0, iter, fmt, ...) \
+    BPI_DBGF((rank), (t0), (iter), fmt, __VA_ARGS__)
+#else
+#define BPI_TILE_DBGF(rank, t0, iter, fmt, ...) do { } while (0)
+#endif
+
 void block_power_iter_split_m_tp(
     const MKL_INT N, const MKL_INT M_local, const int d,
     const int n_iter, const MKL_INT *row_ptr,
@@ -30,61 +80,120 @@ void block_power_iter_split_m_tp(
     int rank = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
+#if DEBUG_POWER_ITER
+    const double dbg_t0 = MPI_Wtime();
+    int world_size = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &world_size);
+    BPI_DBGF(rank, dbg_t0, -1,
+             "START world_size=%d N=%lld M_local=%lld d=%d n_iter=%d row_ptr=%s",
+             world_size, (long long)N, (long long)M_local, d, n_iter,
+             row_ptr ? "non-null" : "NULL");
+
+    // Catch silent 32-bit int overflow passed to MPI_Allreduce(..., N * d, ...)
+    const int64_t nd_count = (int64_t)N * (int64_t)d;
+    if (nd_count > 2147483647LL) {
+        BPI_DBGF(rank, dbg_t0, -1,
+                 "WARNING: N*d=%lld exceeds 32-bit MPI count limit (INT_MAX)",
+                 (long long)nd_count);
+    }
+#else
+    const double dbg_t0 = 0.0;
+    (void)dbg_t0;
+#endif
+
     CPUTimer timer, iter_timer;
     double   dt = 0.0;
 
     // Handle empty column partitions cleanly without breaking MPI collectives
     if (M_local <= 0 || !row_ptr) {
+        BPI_DBG(rank, dbg_t0, -1, "Branch: EMPTY partition");
+
         cpu_timer_init(&timer, "Power Init V (empty)");
         double *Vt_R = (double *)aligned_alloc_64((size_t)d * (size_t)d * sizeof(double));
         if (!Vt_R) {
             fprintf(stderr, "[Rank %d] Failed to allocate Vt_R (%zu bytes)\n",
                     rank, (size_t)d * (size_t)d * sizeof(double));
+            fflush(stderr);
             MPI_Abort(MPI_COMM_WORLD, -1);
         }
 
+        BPI_DBG(rank, dbg_t0, -1, "EMPTY ENTER orthonormalize_distributed_v (03b)");
         orthonormalize_distributed_v(0, d, NULL, Vt_R);
+        BPI_DBG(rank, dbg_t0, -1, "EMPTY EXIT  orthonormalize_distributed_v (03b)");
+
         dt = cpu_timer_destroy(&timer);
         mem_tracker_log(rank, log_dir, "03b_power_init_V");
         time_tracker_log(rank, log_dir, "03b_power_init_V", dt);
 
+        // Matched with non-empty branch below (originally unmatched here)
+#if DEBUG_POWER_ITER
+        BPI_BARRIER(rank, dbg_t0, -1, "after_03b_init_V");
+#else
+        MPI_Barrier(MPI_COMM_WORLD);
+#endif
+
         for (int iter = 0; iter < n_iter; ++iter) {
             cpu_timer_init(&iter_timer, "Power Iteration (empty)");
+            BPI_BARRIER(rank, dbg_t0, iter, "before_04a_forward_spmm");
 
             cpu_timer_init(&timer, "Step 1a: Local Forward SpMM");
+            BPI_DBG(rank, dbg_t0, iter, "EMPTY 04a memset U");
             memset(U, 0, (size_t)N * (size_t)d * sizeof(double));
             dt = cpu_timer_destroy(&timer);
             time_tracker_log_iter(rank, log_dir, "04a_power_forward_spmm", iter, dt);
 
+            BPI_BARRIER(rank, dbg_t0, iter, "after_04a_before_04b_allreduce");
+
             cpu_timer_init(&timer, "Step 1b: AllReduce Forward Pass");
+            BPI_DBG(rank, dbg_t0, iter, "EMPTY ENTER 04b MPI_Allreduce");
             MPI_Allreduce(MPI_IN_PLACE, U, N * d, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            BPI_DBG(rank, dbg_t0, iter, "EMPTY EXIT  04b MPI_Allreduce");
             dt = cpu_timer_destroy(&timer);
             time_tracker_log_iter(rank, log_dir, "04b_power_forward_allreduce", iter, dt);
 
+            BPI_BARRIER(rank, dbg_t0, iter, "after_04b_before_04c_backward_spmm");
+
+            BPI_DBG(rank, dbg_t0, iter, "EMPTY 04c skip (0.0s)");
             time_tracker_log_iter(rank, log_dir, "04c_power_backward_spmm", iter, 0.0);
 
+            BPI_BARRIER(rank, dbg_t0, iter, "after_04c_before_04d_cholesky_qr");
+
             cpu_timer_init(&timer, "Step 3 & 4: Distributed Cholesky QR");
+            BPI_DBG(rank, dbg_t0, iter, "EMPTY ENTER 04d orthonormalize_distributed_v");
             orthonormalize_distributed_v(0, d, NULL, Vt_R);
+            BPI_DBG(rank, dbg_t0, iter, "EMPTY EXIT  04d orthonormalize_distributed_v");
             dt = cpu_timer_destroy(&timer);
             time_tracker_log_iter(rank, log_dir, "04d_power_cholesky_qr", iter, dt);
+
+            BPI_BARRIER(rank, dbg_t0, iter, "after_04d_end_of_iter");
 
             const double iter_dt = cpu_timer_destroy(&iter_timer);
             mem_tracker_log_iter(rank, log_dir, "04_power_iter", iter);
             time_tracker_log_iter(rank, log_dir, "04_power_iter_total", iter, iter_dt);
         }
 
+        BPI_BARRIER(rank, dbg_t0, -1, "before_04e_rayleigh_ritz_spmm");
+
         cpu_timer_init(&timer, "Step 5a: Local Rayleigh-Ritz SpMM");
+        BPI_DBG(rank, dbg_t0, -1, "EMPTY 04e memset U");
         memset(U, 0, (size_t)N * (size_t)d * sizeof(double));
         dt = cpu_timer_destroy(&timer);
         time_tracker_log(rank, log_dir, "04e_power_rayleigh_ritz_spmm", dt);
 
+        BPI_BARRIER(rank, dbg_t0, -1, "after_04e_before_04f_allreduce");
+
         cpu_timer_init(&timer, "Step 5b: AllReduce Rayleigh-Ritz Pass");
+        BPI_DBG(rank, dbg_t0, -1, "EMPTY ENTER 04f MPI_Allreduce");
         MPI_Allreduce(MPI_IN_PLACE, U, N * d, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        BPI_DBG(rank, dbg_t0, -1, "EMPTY EXIT  04f MPI_Allreduce");
         dt = cpu_timer_destroy(&timer);
         time_tracker_log(rank, log_dir, "04f_power_rayleigh_ritz_allreduce", dt);
 
+        BPI_BARRIER(rank, dbg_t0, -1, "after_04f_done");
+
         mem_tracker_log(rank, log_dir, "04b_power_before_free");
         mkl_free(Vt_R);
+        BPI_DBG(rank, dbg_t0, -1, "DONE (empty branch)");
         return;
     }
 
@@ -94,6 +203,12 @@ void block_power_iter_split_m_tp(
     const int64_t total_nnz = (int64_t)row_ptr[M_local] - base_idx;
     const size_t  csr_bytes = ((size_t)M_local + 1) * sizeof(MKL_INT) +
                               (size_t)total_nnz * (sizeof(MKL_INT) + sizeof(double));
+
+    if (total_nnz < 0 || base_idx < 0) {
+        BPI_DBGF(rank, dbg_t0, -1,
+                 "WARNING: suspicious CSR bounds base_idx=%lld row_ptr[M_local]=%lld total_nnz=%lld",
+                 (long long)base_idx, (long long)row_ptr[M_local], (long long)total_nnz);
+    }
 
     // Advise OS page cache for sequential streaming over mmap-backed CSR arrays
 #ifdef POSIX_MADV_SEQUENTIAL
@@ -111,6 +226,12 @@ void block_power_iter_split_m_tp(
     const bool    out_of_core = (avail_ram > 0) && (csr_bytes > ram_budget);
     const MKL_INT row_tile    = out_of_core ? ((M_local < 32768) ? M_local : 32768) : M_local;
 
+    BPI_DBGF(rank, dbg_t0, -1,
+             "CSR config: base_idx=%lld total_nnz=%lld csr_bytes=%zu local_ranks=%d "
+             "avail_ram=%zu ram_budget=%zu out_of_core=%d row_tile=%lld",
+             (long long)base_idx, (long long)total_nnz, csr_bytes, local_ranks,
+             avail_ram, ram_budget, (int)out_of_core, (long long)row_tile);
+
     struct matrix_descr descr;
     memset(&descr, 0, sizeof(descr));
     descr.type = SPARSE_MATRIX_TYPE_GENERAL;
@@ -120,11 +241,13 @@ void block_power_iter_split_m_tp(
     if (!out_of_core) {
 #ifdef POSIX_MADV_WILLNEED
         if (total_nnz > 0) {
+            BPI_DBG(rank, dbg_t0, -1, "Init ENTER POSIX_MADV_WILLNEED (in-core)");
             advise_mmap_range(col_ind + base_idx, (size_t)total_nnz * sizeof(MKL_INT), POSIX_MADV_WILLNEED);
             advise_mmap_range(values + base_idx,  (size_t)total_nnz * sizeof(double),  POSIX_MADV_WILLNEED);
+            BPI_DBG(rank, dbg_t0, -1, "Init EXIT  POSIX_MADV_WILLNEED (in-core)");
         }
 #endif
-        mkl_sparse_d_create_csr(
+        sparse_status_t st_create = mkl_sparse_d_create_csr(
             &Xt_handle,
             SPARSE_INDEX_BASE_ZERO,
             M_local, N,
@@ -133,6 +256,7 @@ void block_power_iter_split_m_tp(
             (MKL_INT *)col_ind,
             (double *)values
         );
+        BPI_CHECK_MKL(rank, dbg_t0, -1, st_create, "init mkl_sparse_d_create_csr(Xt_handle)");
     }
 
     // Check per-rank node RAM budget before allocating V (M_local x d) and Vt_R (d x d)
@@ -143,6 +267,7 @@ void block_power_iter_split_m_tp(
     if (cur_avail_ram > 0 && v_total_bytes > per_rank_ram) {
         fprintf(stderr, "[Rank %d] V + Vt_R (%zu bytes) exceeds per-rank available RAM (%zu bytes)\n",
                 rank, v_total_bytes, per_rank_ram);
+        fflush(stderr);
         MPI_Abort(MPI_COMM_WORLD, -1);
     }
 
@@ -150,6 +275,7 @@ void block_power_iter_split_m_tp(
     double *Vt_R = (double *)aligned_alloc_64((size_t)d * (size_t)d * sizeof(double));
     if (!V || !Vt_R) {
         fprintf(stderr, "[Rank %d] Failed to allocate V (%zu bytes)\n", rank, v_elems * sizeof(double));
+        fflush(stderr);
         MPI_Abort(MPI_COMM_WORLD, -1);
     }
 
@@ -163,24 +289,47 @@ void block_power_iter_split_m_tp(
     }
     vslDeleteStream(&stream);
 
+    BPI_DBG(rank, dbg_t0, -1, "ENTER orthonormalize_distributed_v (03b)");
     orthonormalize_distributed_v(M_local, d, V, Vt_R);
+    BPI_DBG(rank, dbg_t0, -1, "EXIT  orthonormalize_distributed_v (03b)");
 
     dt = cpu_timer_destroy(&timer);
     mem_tracker_log(rank, log_dir, "03b_power_init_V");
     time_tracker_log(rank, log_dir, "03b_power_init_V", dt);
 
+    // Matched with empty branch above (only active when DEBUG_POWER_ITER=1)
+    BPI_BARRIER(rank, dbg_t0, -1, "after_03b_init_V");
+
     for (int iter = 0; iter < n_iter; ++iter) {
         cpu_timer_init(&iter_timer, "Power Iteration");
+        BPI_BARRIER(rank, dbg_t0, iter, "before_04a_forward_spmm");
 
         // Step 1a: Forward pass U = (X^T)^T @ V (N x d)
         cpu_timer_init(&timer, "Step 1a: Local Forward SpMM");
+        BPI_DBGF(rank, dbg_t0, iter, "ENTER 04a forward SpMM (out_of_core=%d)", (int)out_of_core);
         if (!out_of_core) {
-            mkl_sparse_d_mm(SPARSE_OPERATION_TRANSPOSE, 1.0, Xt_handle, descr,
-                            SPARSE_LAYOUT_ROW_MAJOR, V, d, d, 0.0, U, d);
+            sparse_status_t st_mm = mkl_sparse_d_mm(
+                SPARSE_OPERATION_TRANSPOSE, 1.0, Xt_handle, descr,
+                SPARSE_LAYOUT_ROW_MAJOR, V, d, d, 0.0, U, d
+            );
+            BPI_CHECK_MKL(rank, dbg_t0, iter, st_mm, "04a mkl_sparse_d_mm(in-core)");
         } else {
             for (MKL_INT r0 = 0; r0 < M_local; r0 += row_tile) {
-                MKL_INT r1     = (r0 + row_tile < M_local) ? (r0 + row_tile) : M_local;
-                MKL_INT b_rows = r1 - r0;
+                MKL_INT r1        = (r0 + row_tile < M_local) ? (r0 + row_tile) : M_local;
+                MKL_INT b_rows    = r1 - r0;
+                int64_t cur_start = (int64_t)row_ptr[r0];
+                int64_t cur_nnz   = (int64_t)row_ptr[r1] - cur_start;
+
+                BPI_TILE_DBGF(rank, dbg_t0, iter,
+                              "04a tile [%lld,%lld) b_rows=%lld start=%lld nnz=%lld ENTER",
+                              (long long)r0, (long long)r1, (long long)b_rows,
+                              (long long)cur_start, (long long)cur_nnz);
+                if (cur_nnz < 0 || cur_start < base_idx) {
+                    BPI_DBGF(rank, dbg_t0, iter,
+                             "ERROR 04a tile [%lld,%lld) invalid start=%lld nnz=%lld",
+                             (long long)r0, (long long)r1,
+                             (long long)cur_start, (long long)cur_nnz);
+                }
 
 #ifdef POSIX_MADV_WILLNEED
                 if (r1 < M_local) {
@@ -188,13 +337,17 @@ void block_power_iter_split_m_tp(
                     int64_t next_start = (int64_t)row_ptr[r1];
                     int64_t next_nnz   = (int64_t)row_ptr[r2] - next_start;
                     if (next_nnz > 0) {
+                        BPI_TILE_DBGF(rank, dbg_t0, iter,
+                                      "04a tile [%lld,%lld) WILLNEED next [%lld,%lld) nnz=%lld",
+                                      (long long)r0, (long long)r1,
+                                      (long long)r1, (long long)r2, (long long)next_nnz);
                         advise_mmap_range(col_ind + next_start, (size_t)next_nnz * sizeof(MKL_INT), POSIX_MADV_WILLNEED);
                         advise_mmap_range(values + next_start,  (size_t)next_nnz * sizeof(double),  POSIX_MADV_WILLNEED);
                     }
                 }
 #endif
-                sparse_matrix_t tile_Xt;
-                mkl_sparse_d_create_csr(
+                sparse_matrix_t tile_Xt = NULL;
+                sparse_status_t st_create = mkl_sparse_d_create_csr(
                     &tile_Xt, SPARSE_INDEX_BASE_ZERO,
                     b_rows, N,
                     (MKL_INT *)(row_ptr + r0),
@@ -202,42 +355,76 @@ void block_power_iter_split_m_tp(
                     (MKL_INT *)col_ind,
                     (double *)values
                 );
+                BPI_CHECK_MKL(rank, dbg_t0, iter, st_create, "04a tile create_csr");
+
                 double beta = (r0 == 0) ? 0.0 : 1.0;
-                mkl_sparse_d_mm(
-                    SPARSE_OPERATION_TRANSPOSE, 1.0, tile_Xt, descr,
-                    SPARSE_LAYOUT_ROW_MAJOR, V + (size_t)r0 * (size_t)d, d, d,
-                    beta, U, d
-                );
-                mkl_sparse_destroy(tile_Xt);
+                if (st_create == SPARSE_STATUS_SUCCESS) {
+                    sparse_status_t st_mm = mkl_sparse_d_mm(
+                        SPARSE_OPERATION_TRANSPOSE, 1.0, tile_Xt, descr,
+                        SPARSE_LAYOUT_ROW_MAJOR, V + (size_t)r0 * (size_t)d, d, d,
+                        beta, U, d
+                    );
+                    BPI_CHECK_MKL(rank, dbg_t0, iter, st_mm, "04a tile mkl_sparse_d_mm");
+                    sparse_status_t st_destroy = mkl_sparse_destroy(tile_Xt);
+                    BPI_CHECK_MKL(rank, dbg_t0, iter, st_destroy, "04a tile destroy");
+                }
 
 #ifdef POSIX_MADV_DONTNEED
-                int64_t cur_start = (int64_t)row_ptr[r0];
-                int64_t cur_nnz   = (int64_t)row_ptr[r1] - cur_start;
                 if (cur_nnz > 0) {
+                    BPI_TILE_DBGF(rank, dbg_t0, iter,
+                                  "04a tile [%lld,%lld) DONTNEED nnz=%lld",
+                                  (long long)r0, (long long)r1, (long long)cur_nnz);
                     advise_mmap_range(col_ind + cur_start, (size_t)cur_nnz * sizeof(MKL_INT), POSIX_MADV_DONTNEED);
                     advise_mmap_range(values + cur_start,  (size_t)cur_nnz * sizeof(double),  POSIX_MADV_DONTNEED);
                 }
 #endif
+                BPI_TILE_DBGF(rank, dbg_t0, iter,
+                              "04a tile [%lld,%lld) EXIT",
+                              (long long)r0, (long long)r1);
             }
         }
         dt = cpu_timer_destroy(&timer);
+        BPI_DBGF(rank, dbg_t0, iter, "EXIT  04a forward SpMM dt=%.4fs", dt);
         time_tracker_log_iter(rank, log_dir, "04a_power_forward_spmm", iter, dt);
+
+        BPI_BARRIER(rank, dbg_t0, iter, "after_04a_before_04b_allreduce");
 
         // Step 1b: AllReduce Forward Pass (U = sum(U_local))
         cpu_timer_init(&timer, "Step 1b: AllReduce Forward Pass");
+        BPI_DBG(rank, dbg_t0, iter, "ENTER 04b MPI_Allreduce");
         MPI_Allreduce(MPI_IN_PLACE, U, N * d, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         dt = cpu_timer_destroy(&timer);
+        BPI_DBGF(rank, dbg_t0, iter, "EXIT  04b MPI_Allreduce dt=%.4fs", dt);
         time_tracker_log_iter(rank, log_dir, "04b_power_forward_allreduce", iter, dt);
+
+        BPI_BARRIER(rank, dbg_t0, iter, "after_04b_before_04c_backward_spmm");
 
         // Step 2: Backward pass V = X^T @ U (M_local x d)
         cpu_timer_init(&timer, "Step 2: Local Backward SpMM");
+        BPI_DBGF(rank, dbg_t0, iter, "ENTER 04c backward SpMM (out_of_core=%d)", (int)out_of_core);
         if (!out_of_core) {
-            mkl_sparse_d_mm(SPARSE_OPERATION_NON_TRANSPOSE, 1.0, Xt_handle, descr,
-                            SPARSE_LAYOUT_ROW_MAJOR, U, d, d, 0.0, V, d);
+            sparse_status_t st_mm = mkl_sparse_d_mm(
+                SPARSE_OPERATION_NON_TRANSPOSE, 1.0, Xt_handle, descr,
+                SPARSE_LAYOUT_ROW_MAJOR, U, d, d, 0.0, V, d
+            );
+            BPI_CHECK_MKL(rank, dbg_t0, iter, st_mm, "04c mkl_sparse_d_mm(in-core)");
         } else {
             for (MKL_INT r0 = 0; r0 < M_local; r0 += row_tile) {
-                MKL_INT r1     = (r0 + row_tile < M_local) ? (r0 + row_tile) : M_local;
-                MKL_INT b_rows = r1 - r0;
+                MKL_INT r1        = (r0 + row_tile < M_local) ? (r0 + row_tile) : M_local;
+                MKL_INT b_rows    = r1 - r0;
+                int64_t cur_start = (int64_t)row_ptr[r0];
+                int64_t cur_nnz   = (int64_t)row_ptr[r1] - cur_start;
+
+                BPI_TILE_DBGF(rank, dbg_t0, iter,
+                              "04c tile [%lld,%lld) b_rows=%lld start=%lld nnz=%lld ENTER",
+                              (long long)r0, (long long)r1, (long long)b_rows,
+                              (long long)cur_start, (long long)cur_nnz);
+                if (cur_nnz < 0 || cur_start < base_idx) {
+                    BPI_DBGF(rank, dbg_t0, iter,
+                             "ERROR 04c tile [%lld,%lld) invalid start=%lld nnz=%lld",
+                             (long long)r0, (long long)r1,
+                             (long long)cur_start, (long long)cur_nnz);
+                }
 
 #ifdef POSIX_MADV_WILLNEED
                 if (r1 < M_local) {
@@ -245,13 +432,20 @@ void block_power_iter_split_m_tp(
                     int64_t next_start = (int64_t)row_ptr[r1];
                     int64_t next_nnz   = (int64_t)row_ptr[r2] - next_start;
                     if (next_nnz > 0) {
+                        BPI_TILE_DBGF(rank, dbg_t0, iter,
+                                      "04c tile [%lld,%lld) WILLNEED next [%lld,%lld) nnz=%lld",
+                                      (long long)r0, (long long)r1,
+                                      (long long)r1, (long long)r2, (long long)next_nnz);
                         advise_mmap_range(col_ind + next_start, (size_t)next_nnz * sizeof(MKL_INT), POSIX_MADV_WILLNEED);
                         advise_mmap_range(values + next_start,  (size_t)next_nnz * sizeof(double),  POSIX_MADV_WILLNEED);
                     }
                 }
 #endif
-                sparse_matrix_t tile_Xt;
-                mkl_sparse_d_create_csr(
+                BPI_TILE_DBGF(rank, dbg_t0, iter,
+                              "04c tile [%lld,%lld) ENTER create_csr",
+                              (long long)r0, (long long)r1);
+                sparse_matrix_t tile_Xt = NULL;
+                sparse_status_t st_create = mkl_sparse_d_create_csr(
                     &tile_Xt, SPARSE_INDEX_BASE_ZERO,
                     b_rows, N,
                     (MKL_INT *)(row_ptr + r0),
@@ -259,49 +453,86 @@ void block_power_iter_split_m_tp(
                     (MKL_INT *)col_ind,
                     (double *)values
                 );
-                mkl_sparse_d_mm(
-                    SPARSE_OPERATION_NON_TRANSPOSE, 1.0, tile_Xt, descr,
-                    SPARSE_LAYOUT_ROW_MAJOR, U, d, d,
-                    0.0, V + (size_t)r0 * (size_t)d, d
-                );
-                mkl_sparse_destroy(tile_Xt);
+                BPI_CHECK_MKL(rank, dbg_t0, iter, st_create, "04c tile create_csr");
+
+                if (st_create == SPARSE_STATUS_SUCCESS) {
+                    BPI_TILE_DBGF(rank, dbg_t0, iter,
+                                  "04c tile [%lld,%lld) ENTER mkl_sparse_d_mm",
+                                  (long long)r0, (long long)r1);
+                    sparse_status_t st_mm = mkl_sparse_d_mm(
+                        SPARSE_OPERATION_NON_TRANSPOSE, 1.0, tile_Xt, descr,
+                        SPARSE_LAYOUT_ROW_MAJOR, U, d, d,
+                        0.0, V + (size_t)r0 * (size_t)d, d
+                    );
+                    BPI_CHECK_MKL(rank, dbg_t0, iter, st_mm, "04c tile mkl_sparse_d_mm");
+
+                    BPI_TILE_DBGF(rank, dbg_t0, iter,
+                                  "04c tile [%lld,%lld) ENTER destroy",
+                                  (long long)r0, (long long)r1);
+                    sparse_status_t st_destroy = mkl_sparse_destroy(tile_Xt);
+                    BPI_CHECK_MKL(rank, dbg_t0, iter, st_destroy, "04c tile destroy");
+                }
 
 #ifdef POSIX_MADV_DONTNEED
-                int64_t cur_start = (int64_t)row_ptr[r0];
-                int64_t cur_nnz   = (int64_t)row_ptr[r1] - cur_start;
                 if (cur_nnz > 0) {
+                    BPI_TILE_DBGF(rank, dbg_t0, iter,
+                                  "04c tile [%lld,%lld) DONTNEED nnz=%lld",
+                                  (long long)r0, (long long)r1, (long long)cur_nnz);
                     advise_mmap_range(col_ind + cur_start, (size_t)cur_nnz * sizeof(MKL_INT), POSIX_MADV_DONTNEED);
                     advise_mmap_range(values + cur_start,  (size_t)cur_nnz * sizeof(double),  POSIX_MADV_DONTNEED);
                 }
 #endif
+                BPI_TILE_DBGF(rank, dbg_t0, iter,
+                              "04c tile [%lld,%lld) EXIT",
+                              (long long)r0, (long long)r1);
             }
         }
         dt = cpu_timer_destroy(&timer);
+        BPI_DBGF(rank, dbg_t0, iter, "EXIT  04c backward SpMM dt=%.4fs", dt);
         time_tracker_log_iter(rank, log_dir, "04c_power_backward_spmm", iter, dt);
+
+        BPI_BARRIER(rank, dbg_t0, iter, "after_04c_before_04d_cholesky_qr");
 
         // Step 3 & 4: Orthonormalize V in-place via distributed Cholesky QR
         cpu_timer_init(&timer, "Step 3 & 4: Distributed Cholesky QR");
+        BPI_DBG(rank, dbg_t0, iter, "ENTER 04d orthonormalize_distributed_v");
         orthonormalize_distributed_v(M_local, d, V, Vt_R);
         dt = cpu_timer_destroy(&timer);
+        BPI_DBGF(rank, dbg_t0, iter, "EXIT  04d orthonormalize_distributed_v dt=%.4fs", dt);
         time_tracker_log_iter(rank, log_dir, "04d_power_cholesky_qr", iter, dt);
+
+        BPI_BARRIER(rank, dbg_t0, iter, "after_04d_end_of_iter");
 
         const double iter_dt = cpu_timer_destroy(&iter_timer);
         mem_tracker_log_iter(rank, log_dir, "04_power_iter", iter);
         time_tracker_log_iter(rank, log_dir, "04_power_iter_total", iter, iter_dt);
     }
 
+    BPI_BARRIER(rank, dbg_t0, -1, "before_04e_rayleigh_ritz_spmm");
+
     // Step 5a: Final Rayleigh-Ritz projection U = (X^T)^T @ V
     cpu_timer_init(&timer, "Step 5a: Local Rayleigh-Ritz SpMM");
+    BPI_DBGF(rank, dbg_t0, -1, "ENTER 04e rayleigh_ritz SpMM (out_of_core=%d)", (int)out_of_core);
     if (!out_of_core) {
-        mkl_sparse_d_mm(SPARSE_OPERATION_TRANSPOSE, 1.0, Xt_handle, descr,
-                        SPARSE_LAYOUT_ROW_MAJOR, V, d, d, 0.0, U, d);
+        sparse_status_t st_mm = mkl_sparse_d_mm(
+            SPARSE_OPERATION_TRANSPOSE, 1.0, Xt_handle, descr,
+            SPARSE_LAYOUT_ROW_MAJOR, V, d, d, 0.0, U, d
+        );
+        BPI_CHECK_MKL(rank, dbg_t0, -1, st_mm, "04e mkl_sparse_d_mm(in-core)");
     } else {
         for (MKL_INT r0 = 0; r0 < M_local; r0 += row_tile) {
-            MKL_INT r1     = (r0 + row_tile < M_local) ? (r0 + row_tile) : M_local;
-            MKL_INT b_rows = r1 - r0;
+            MKL_INT r1        = (r0 + row_tile < M_local) ? (r0 + row_tile) : M_local;
+            MKL_INT b_rows    = r1 - r0;
+            int64_t cur_start = (int64_t)row_ptr[r0];
+            int64_t cur_nnz   = (int64_t)row_ptr[r1] - cur_start;
 
-            sparse_matrix_t tile_Xt;
-            mkl_sparse_d_create_csr(
+            BPI_TILE_DBGF(rank, dbg_t0, -1,
+                          "04e tile [%lld,%lld) b_rows=%lld start=%lld nnz=%lld ENTER",
+                          (long long)r0, (long long)r1, (long long)b_rows,
+                          (long long)cur_start, (long long)cur_nnz);
+
+            sparse_matrix_t tile_Xt = NULL;
+            sparse_status_t st_create = mkl_sparse_d_create_csr(
                 &tile_Xt, SPARSE_INDEX_BASE_ZERO,
                 b_rows, N,
                 (MKL_INT *)(row_ptr + r0),
@@ -309,23 +540,40 @@ void block_power_iter_split_m_tp(
                 (MKL_INT *)col_ind,
                 (double *)values
             );
+            BPI_CHECK_MKL(rank, dbg_t0, -1, st_create, "04e tile create_csr");
+
             double beta = (r0 == 0) ? 0.0 : 1.0;
-            mkl_sparse_d_mm(
-                SPARSE_OPERATION_TRANSPOSE, 1.0, tile_Xt, descr,
-                SPARSE_LAYOUT_ROW_MAJOR, V + (size_t)r0 * (size_t)d, d, d,
-                beta, U, d
-            );
-            mkl_sparse_destroy(tile_Xt);
+            if (st_create == SPARSE_STATUS_SUCCESS) {
+                sparse_status_t st_mm = mkl_sparse_d_mm(
+                    SPARSE_OPERATION_TRANSPOSE, 1.0, tile_Xt, descr,
+                    SPARSE_LAYOUT_ROW_MAJOR, V + (size_t)r0 * (size_t)d, d, d,
+                    beta, U, d
+                );
+                BPI_CHECK_MKL(rank, dbg_t0, -1, st_mm, "04e tile mkl_sparse_d_mm");
+                sparse_status_t st_destroy = mkl_sparse_destroy(tile_Xt);
+                BPI_CHECK_MKL(rank, dbg_t0, -1, st_destroy, "04e tile destroy");
+            }
+
+            BPI_TILE_DBGF(rank, dbg_t0, -1,
+                          "04e tile [%lld,%lld) EXIT",
+                          (long long)r0, (long long)r1);
         }
     }
     dt = cpu_timer_destroy(&timer);
+    BPI_DBGF(rank, dbg_t0, -1, "EXIT  04e rayleigh_ritz SpMM dt=%.4fs", dt);
     time_tracker_log(rank, log_dir, "04e_power_rayleigh_ritz_spmm", dt);
+
+    BPI_BARRIER(rank, dbg_t0, -1, "after_04e_before_04f_allreduce");
 
     // Step 5b: AllReduce Rayleigh-Ritz Pass
     cpu_timer_init(&timer, "Step 5b: AllReduce Rayleigh-Ritz Pass");
+    BPI_DBG(rank, dbg_t0, -1, "ENTER 04f MPI_Allreduce");
     MPI_Allreduce(MPI_IN_PLACE, U, N * d, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     dt = cpu_timer_destroy(&timer);
+    BPI_DBGF(rank, dbg_t0, -1, "EXIT  04f MPI_Allreduce dt=%.4fs", dt);
     time_tracker_log(rank, log_dir, "04f_power_rayleigh_ritz_allreduce", dt);
+
+    BPI_BARRIER(rank, dbg_t0, -1, "after_04f_done");
 
     if (Xt_handle) {
         mkl_sparse_destroy(Xt_handle);
@@ -342,8 +590,8 @@ void block_power_iter_split_m_tp(
     mem_tracker_log(rank, log_dir, "04b_power_before_free");
     mkl_free(V);
     mkl_free(Vt_R);
+    BPI_DBG(rank, dbg_t0, -1, "DONE");
 }
-
 
 void calculate_split_m_tp(
     const MKL_INT N, const MKL_INT M_local,
