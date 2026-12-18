@@ -25,6 +25,15 @@ void get_row_range_4aligned(
     const MKL_INT N, const int row_id, const int P_r,
     MKL_INT *N_start, MKL_INT *N_end
 );
+int pread_2d_tile_to_heap(
+    const int fd,
+    unsigned char *heap_buf,
+    const off_t col_byte_offset,
+    const MKL_INT M_local,
+    const size_t bytes_per_snp,
+    const size_t b_start,
+    const size_t slice_bytes
+);
 void get_contiguous_range(
     const MKL_INT total, const int part_id, const int num_parts,
     MKL_INT *start, MKL_INT *end

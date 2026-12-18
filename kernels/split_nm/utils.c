@@ -93,6 +93,95 @@ void get_row_range_4aligned(
     *N_end   = e;
 }
 
+int pread_2d_tile_to_heap(
+    const int fd,
+    unsigned char *heap_buf,
+    const off_t col_byte_offset,
+    const MKL_INT M_local,
+    const size_t bytes_per_snp,
+    const size_t b_start,
+    const size_t slice_bytes
+) {
+    const size_t tile_bytes = (size_t)M_local * slice_bytes;
+
+    // Contiguous read when each tile's row slice spans the full SNP record
+    if (slice_bytes == bytes_per_snp) {
+        size_t total_read = 0;
+        while (total_read < tile_bytes) {
+            ssize_t r = pread(
+                fd, heap_buf + total_read,
+                tile_bytes - total_read,
+                col_byte_offset + (off_t)total_read
+            );
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) return 0;
+            total_read += (size_t)r;
+        }
+        return 1;
+    }
+
+    // Batch small-N SNPs through a 4 MB staging buffer to amortize pread syscalls
+    if (bytes_per_snp < 65536ULL) {
+        const size_t target_stage = 4ULL * 1024ULL * 1024ULL;
+        MKL_INT snps_per_chunk = (MKL_INT)(target_stage / bytes_per_snp);
+        if (snps_per_chunk < 1) snps_per_chunk = 1;
+        if (snps_per_chunk > M_local) snps_per_chunk = M_local;
+
+        unsigned char *stage_buf = (unsigned char *)malloc((size_t)snps_per_chunk * bytes_per_snp);
+        if (stage_buf) {
+            for (MKL_INT j0 = 0; j0 < M_local; j0 += snps_per_chunk) {
+                const MKL_INT cnt         = (M_local - j0 < snps_per_chunk) ? (M_local - j0) : snps_per_chunk;
+                const size_t  chunk_bytes = (size_t)cnt * bytes_per_snp;
+                const off_t   chunk_off   = col_byte_offset + (off_t)j0 * (off_t)bytes_per_snp;
+
+                size_t chunk_read = 0;
+                while (chunk_read < chunk_bytes) {
+                    ssize_t r = pread(
+                        fd, stage_buf + chunk_read,
+                        chunk_bytes - chunk_read,
+                        chunk_off + (off_t)chunk_read
+                    );
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) {
+                        free(stage_buf);
+                        return 0;
+                    }
+                    chunk_read += (size_t)r;
+                }
+
+                for (MKL_INT k = 0; k < cnt; ++k) {
+                    memcpy(
+                        heap_buf + (size_t)(j0 + k) * slice_bytes,
+                        stage_buf + (size_t)k * bytes_per_snp + b_start,
+                        slice_bytes
+                    );
+                }
+            }
+            free(stage_buf);
+            return 1;
+        }
+    }
+
+    // Direct per-SNP pread when each SNP is large or staging allocation failed
+    for (MKL_INT j = 0; j < M_local; ++j) {
+        const off_t    snp_off  = col_byte_offset + (off_t)j * (off_t)bytes_per_snp + (off_t)b_start;
+        unsigned char *dst_ptr  = heap_buf + (size_t)j * slice_bytes;
+        size_t         snp_read = 0;
+
+        while (snp_read < slice_bytes) {
+            ssize_t r = pread(
+                fd, dst_ptr + snp_read,
+                slice_bytes - snp_read,
+                snp_off + (off_t)snp_read
+            );
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) return 0;
+            snp_read += (size_t)r;
+        }
+    }
+    return 1;
+}
+
 /**
  * Globally orthonormalizes column-partitioned V_local (M_local x d, Row-Major)
  * across row_comm (size P_c) via distributed Cholesky QR:
